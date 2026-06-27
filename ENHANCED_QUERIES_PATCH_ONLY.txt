@@ -1,0 +1,3288 @@
+==================================================
+QUERY NAME: fact_governance_audit_master
+==================================================
+let
+    Main = stg_main_source,
+    OutageAgg = agg_outage_by_cr,
+
+    ToleranceSeconds =
+        try Number.From(p_duration_tolerance_seconds)
+        otherwise 300,
+
+    TextValue = (v as any) as text =>
+        if v = null then "" else Text.From(v),
+
+    // Consolidate Main Source duplicates before joining outage data so this master fact returns exactly one row per CR.
+    MainBuffered = Table.Buffer(Main),
+
+    MainGrouped =
+        Table.Group(
+            MainBuffered,
+            {"cr_id"},
+            {
+                {"source_row_count", each List.Max(List.Transform(Table.Column(_, "source_row_count"), each fn_safe_number(_))), Int64.Type},
+                {"duplicate_cr_flag", each Table.RowCount(_) > 1 or List.AnyTrue(List.Transform(Table.Column(_, "duplicate_cr_flag"), each fn_safe_logical(_))), type logical},
+                {"data", each Table.FirstN(_, 1), type table}
+            }
+        ),
+
+    MainExpanded =
+        Table.ExpandTableColumn(
+            MainGrouped,
+            "data",
+            List.RemoveItems(Table.ColumnNames(MainBuffered), {"cr_id", "source_row_count", "duplicate_cr_flag"}),
+            List.RemoveItems(Table.ColumnNames(MainBuffered), {"cr_id", "source_row_count", "duplicate_cr_flag"})
+        ),
+
+    Merged =
+        Table.NestedJoin(
+            MainExpanded,
+            {"cr_id"},
+            OutageAgg,
+            {"cr_id"},
+            "outage_data",
+            JoinKind.LeftOuter
+        ),
+
+    Expanded =
+        Table.ExpandTableColumn(
+            Merged,
+            "outage_data",
+            {
+                "outage_report_row_count",
+                "outage_report_max_duration_seconds",
+                "outage_report_total_duration_seconds",
+                "outage_report_event_window_duration_seconds",
+                "outage_report_selected_duration_seconds",
+                "outage_report_duration_seconds",
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "affected_object_list",
+                "first_original_event_time",
+                "last_clearance_time",
+                "cr_in_outage_report_flag",
+                "outage_duration_suspect_flag"
+            },
+            {
+                "outage_report_row_count",
+                "outage_report_max_duration_seconds",
+                "outage_report_total_duration_seconds",
+                "outage_report_event_window_duration_seconds",
+                "outage_report_selected_duration_seconds",
+                "outage_report_duration_seconds",
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "affected_object_list",
+                "first_original_event_time",
+                "last_clearance_time",
+                "cr_in_outage_report_flag",
+                "outage_duration_suspect_flag"
+            }
+        ),
+
+    ReplacedNullNumbers =
+        Table.ReplaceValue(
+            Expanded,
+            null,
+            0,
+            Replacer.ReplaceValue,
+            {
+                "outage_report_row_count",
+                "outage_report_max_duration_seconds",
+                "outage_report_total_duration_seconds",
+                "outage_report_event_window_duration_seconds",
+                "outage_report_selected_duration_seconds",
+                "outage_report_duration_seconds"
+            }
+        ),
+
+    ReplacedNullText =
+        Table.ReplaceValue(
+            ReplacedNullNumbers,
+            null,
+            "",
+            Replacer.ReplaceValue,
+            {
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "affected_object_list"
+            }
+        ),
+
+    RemovedOldAuditFlags =
+        Table.RemoveColumns(
+            ReplacedNullText,
+            {
+                "outage_report_row_exists_flag",
+                "outage_report_valid_duration_flag",
+                "outage_report_exists_flag",
+                "cr_match_status",
+                "comment_review_outage_flag",
+                "comment_review_outage_evidence_flag",
+                "comment_review_outage_text_without_duration_flag",
+                "actual_outage_without_schedule_flag",
+                "actual_outage_outside_schedule_flag",
+                "actual_within_schedule_flag",
+                "actual_outage_comment_no_outage_conflict_flag",
+                "planned_outage_wrong_report_flag",
+                "actual_outage_missing_report_flag",
+                "comment_review_outage_missing_report_flag",
+                "unplanned_missing_outage_flag",
+                "combined_missing_outage_flag",
+                "actual_outage_duration_suspect_flag",
+                "actual_vs_report_duration_mismatch_flag",
+                "schedule_vs_report_duration_mismatch_flag",
+                "actual_comment_review_report_mismatch_flag",
+                "outage_report_without_cr_outage_flag",
+                "scheduled_outage_without_actual_or_report_flag",
+                "scheduled_outage_no_valid_report_check_flag",
+                "planned_unplanned_type_mismatch_flag",
+                "closure_code_clean",
+                "completion_code_clean",
+                "closure_success_flag",
+                "wrong_closure_code_flag",
+                "not_implemented_or_cancelled_flag",
+                "ambiguous_outage_text_flag",
+                "hard_governance_violation_flag",
+                "final_governance_violation_flag",
+                "final_audit_status",
+                "governance_risk_level",
+                "final_recommendation",
+                "closure_recommendation_code",
+                "duration_gap_actual_vs_report_seconds",
+                "duration_gap_actual_vs_report_text",
+                "early_start_seconds",
+                "late_end_seconds",
+                "outside_schedule_gap_seconds",
+                "outside_schedule_gap_text",
+                "final_management_action",
+                "recommended_action_owner",
+                "manual_review_priority",
+                "plan_duration_text",
+                "implementation_duration_text",
+                "sched_outage_duration_text",
+                "actual_outage_duration_text",
+                "outage_report_duration_text",
+                "outage_report_max_duration_text",
+                "outage_report_event_window_duration_text",
+                "closing_comment_duration_text",
+                "review_result_duration_text",
+                "comment_review_duration_text"
+            },
+            MissingField.Ignore
+        ),
+
+    AddedReportRowExistsFlag =
+        Table.AddColumn(
+            RemovedOldAuditFlags,
+            "outage_report_row_exists_flag",
+            each fn_safe_number(Record.FieldOrDefault(_, "outage_report_row_count", 0)) > 0,
+            type logical
+        ),
+
+    AddedReportValidDurationFlag =
+        Table.AddColumn(
+            AddedReportRowExistsFlag,
+            "outage_report_valid_duration_flag",
+            each fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)) > 0,
+            type logical
+        ),
+
+    AddedOutageReportExistsFlag =
+        Table.AddColumn(
+            AddedReportValidDurationFlag,
+            "outage_report_exists_flag",
+            each fn_safe_logical(Record.FieldOrDefault(_, "outage_report_row_exists_flag", false)),
+            type logical
+        ),
+
+    AddedCRMatchStatus =
+        Table.AddColumn(
+            AddedOutageReportExistsFlag,
+            "cr_match_status",
+            each
+                if fn_safe_logical(Record.FieldOrDefault(_, "outage_report_row_exists_flag", false))
+                    and fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                then "CR Found in Both Sources With Valid Duration"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_report_row_exists_flag", false))
+                    and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                then "CR Found in Outage Report But Duration Missing/Invalid"
+                else "CR in Main Source Only / Missing in Outage Report",
+            type text
+        ),
+
+    AddedCommentReviewOutageEvidenceFlag =
+        Table.AddColumn(
+            AddedCRMatchStatus,
+            "comment_review_outage_evidence_flag",
+            each
+                let
+                    ClosingOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_outage_flag", false)),
+                    ReviewOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "review_comment_outage_flag", false)),
+                    ClosingNoOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false)),
+                    ReviewNoOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false)),
+                    ClosingDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "closing_comment_duration_seconds", 0)),
+                    ReviewDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "review_result_duration_seconds", 0)),
+                    CommentReviewDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0)),
+                    UnplannedText =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_unplanned_flag", false))
+                        or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_unplanned_flag", false)),
+                    NoOutageText =
+                        ClosingNoOutage or ReviewNoOutage,
+                    OutageKeywordEvidence =
+                        (ClosingOutage or ReviewOutage) and not NoOutageText,
+                    DurationEvidence =
+                        (ClosingDur > 0 or ReviewDur > 0 or CommentReviewDur > 0) and not NoOutageText
+                in
+                    OutageKeywordEvidence or DurationEvidence or UnplannedText,
+            type logical
+        ),
+
+    AddedCommentReviewOutageFlag =
+        Table.AddColumn(
+            AddedCommentReviewOutageEvidenceFlag,
+            "comment_review_outage_flag",
+            each fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_evidence_flag", false)),
+            type logical
+        ),
+
+    AddedOutageTextWithoutDurationFlag =
+        Table.AddColumn(
+            AddedCommentReviewOutageFlag,
+            "comment_review_outage_text_without_duration_flag",
+            each
+                let
+                    ClosingOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_outage_flag", false)),
+                    ReviewOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "review_comment_outage_flag", false)),
+                    ClosingNoOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false)),
+                    ReviewNoOutage =
+                        fn_safe_logical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false)),
+                    ClosingDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "closing_comment_duration_seconds", 0)),
+                    ReviewDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "review_result_duration_seconds", 0)),
+                    CommentReviewDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0)),
+                    NoOutageText =
+                        ClosingNoOutage or ReviewNoOutage
+                in
+                    (ClosingOutage or ReviewOutage)
+                    and not NoOutageText
+                    and ClosingDur = 0
+                    and ReviewDur = 0
+                    and CommentReviewDur = 0,
+            type logical
+        ),
+
+    AddedActualWithoutScheduleFlag =
+        Table.AddColumn(
+            AddedOutageTextWithoutDurationFlag,
+            "actual_outage_without_schedule_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false)),
+            type logical
+        ),
+
+    AddedActualOutsideScheduleFlag =
+        Table.AddColumn(
+            AddedActualWithoutScheduleFlag,
+            "actual_outage_outside_schedule_flag",
+            each
+                let
+                    ActualFlag =
+                        fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_flag", false)),
+                    ScheduledFlag =
+                        fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false)),
+                    SchedStart =
+                        Record.FieldOrDefault(_, "sched_outage_start", null),
+                    SchedEnd =
+                        Record.FieldOrDefault(_, "sched_outage_end", null),
+                    ActualStart =
+                        Record.FieldOrDefault(_, "actual_outage_start", null),
+                    ActualEnd =
+                        Record.FieldOrDefault(_, "actual_outage_end", null)
+                in
+                    ActualFlag
+                    and ScheduledFlag
+                    and (
+                        SchedStart = null
+                        or SchedEnd = null
+                        or ActualStart = null
+                        or ActualEnd = null
+                        or ActualStart < SchedStart
+                        or ActualEnd > SchedEnd
+                    ),
+            type logical
+        ),
+
+    AddedActualWithinScheduleFlag =
+        Table.AddColumn(
+            AddedActualOutsideScheduleFlag,
+            "actual_within_schedule_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_flag", false))
+                and fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false)),
+            type logical
+        ),
+
+    AddedCommentNoOutageConflict =
+        Table.AddColumn(
+            AddedActualWithinScheduleFlag,
+            "actual_outage_comment_no_outage_conflict_flag",
+            each
+                fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) > 0
+                and (
+                    fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false))
+                ),
+            type logical
+        ),
+
+    AddedActualMissingReportFlag =
+        Table.AddColumn(
+            AddedCommentNoOutageConflict,
+            "actual_outage_missing_report_flag",
+            each
+                fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) > 0
+                and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+            type logical
+        ),
+
+    AddedCommentReviewMissingReportFlag =
+        Table.AddColumn(
+            AddedActualMissingReportFlag,
+            "comment_review_outage_missing_report_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_evidence_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+            type logical
+        ),
+
+    AddedUnplannedMissingFlag =
+        Table.AddColumn(
+            AddedCommentReviewMissingReportFlag,
+            "unplanned_missing_outage_flag",
+            each
+                (
+                    fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_unplanned_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_unplanned_flag", false))
+                )
+                and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+            type logical
+        ),
+
+    AddedCombinedMissingOutageFlag =
+        Table.AddColumn(
+            AddedUnplannedMissingFlag,
+            "combined_missing_outage_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false)),
+            type logical
+        ),
+
+    AddedScheduledNoValidReportCheckFlag =
+        Table.AddColumn(
+            AddedCombinedMissingOutageFlag,
+            "scheduled_outage_no_valid_report_check_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+            type logical
+        ),
+
+    AddedActualOutageDurationSuspectFlag =
+        Table.AddColumn(
+            AddedScheduledNoValidReportCheckFlag,
+            "actual_outage_duration_suspect_flag",
+            each
+                let
+                    ActualDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+                    ReportDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)),
+                    CommentReviewDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0)),
+                    ReportValid =
+                        fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+                    ActualDiffersFromReport =
+                        ActualDur > 0 and ReportValid and ReportDur > 0 and Number.Abs(ActualDur - ReportDur) > ToleranceSeconds,
+                    CommentMatchesReport =
+                        CommentReviewDur > 0 and ReportDur > 0 and Number.Abs(CommentReviewDur - ReportDur) <= ToleranceSeconds
+                in
+                    ActualDiffersFromReport and CommentMatchesReport,
+            type logical
+        ),
+
+    AddedActualVsReportMismatchFlag =
+        Table.AddColumn(
+            AddedActualOutageDurationSuspectFlag,
+            "actual_vs_report_duration_mismatch_flag",
+            each
+                let
+                    ActualDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+                    ReportDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)),
+                    ReportValid =
+                        fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false)),
+                    SuspectActual =
+                        fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false))
+                in
+                    ActualDur > 0
+                    and ReportValid
+                    and ReportDur > 0
+                    and Number.Abs(ActualDur - ReportDur) > ToleranceSeconds
+                    and not SuspectActual,
+            type logical
+        ),
+
+    AddedScheduleVsReportMismatchFlag =
+        Table.AddColumn(
+            AddedActualVsReportMismatchFlag,
+            "schedule_vs_report_duration_mismatch_flag",
+            each
+                fn_safe_number(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)) > 0
+                and fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                and Number.Abs(
+                    fn_safe_number(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0))
+                    - fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0))
+                ) > ToleranceSeconds,
+            type logical
+        ),
+
+    AddedActualCommentReviewMismatchFlag =
+        Table.AddColumn(
+            AddedScheduleVsReportMismatchFlag,
+            "actual_comment_review_report_mismatch_flag",
+            each
+                let
+                    SuspectActual =
+                        fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false)),
+                    ActualDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+                    CommentReviewDur =
+                        if
+                            fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false))
+                            or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false))
+                        then 0
+                        else fn_safe_number(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0)),
+                    ReportDur =
+                        fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)),
+                    ActualVsComment =
+                        not SuspectActual
+                        and ActualDur > 0
+                        and CommentReviewDur > 0
+                        and Number.Abs(ActualDur - CommentReviewDur) > ToleranceSeconds,
+                    ActualVsReport =
+                        not SuspectActual
+                        and ActualDur > 0
+                        and ReportDur > 0
+                        and Number.Abs(ActualDur - ReportDur) > ToleranceSeconds,
+                    CommentVsReport =
+                        CommentReviewDur > 0
+                        and ReportDur > 0
+                        and Number.Abs(CommentReviewDur - ReportDur) > ToleranceSeconds
+                in
+                    ActualVsComment or ActualVsReport or CommentVsReport,
+            type logical
+        ),
+
+    AddedAmbiguousOutageTextFlag =
+        Table.AddColumn(
+            AddedActualCommentReviewMismatchFlag,
+            "ambiguous_outage_text_flag",
+            each
+                (
+                    fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false))
+                )
+                and
+                (
+                    fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) > 0
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_unplanned_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_unplanned_flag", false))
+                ),
+            type logical
+        ),
+
+    AddedPlannedWrongReportFlag =
+        Table.AddColumn(
+            AddedAmbiguousOutageTextFlag,
+            "planned_outage_wrong_report_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                and
+                (
+                    fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false))
+                ),
+            type logical
+        ),
+
+    AddedOutageReportWithoutCROutageFlag =
+        Table.AddColumn(
+            AddedPlannedWrongReportFlag,
+            "outage_report_without_cr_outage_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_outage_keyword_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "review_comment_outage_keyword_flag", false)),
+            type logical
+        ),
+
+    AddedScheduledWithoutActualOrReportFlag =
+        Table.AddColumn(
+            AddedOutageReportWithoutCROutageFlag,
+            "scheduled_outage_without_actual_or_report_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                and not fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_flag", false)),
+            type logical
+        ),
+
+    AddedTypeMismatchFlag =
+        Table.AddColumn(
+            AddedScheduledWithoutActualOrReportFlag,
+            "planned_unplanned_type_mismatch_flag",
+            each
+                let
+                    OutageType =
+                        fn_clean_text(Record.FieldOrDefault(_, "outage_type_summary", "")),
+                    CommentUnplanned =
+                        fn_safe_logical(Record.FieldOrDefault(_, "closing_comment_unplanned_flag", false))
+                        or fn_safe_logical(Record.FieldOrDefault(_, "review_comment_unplanned_flag", false)),
+                    ReportUnplanned =
+                        Text.Contains(OutageType, "UNPLANNED"),
+                    ReportPlanned =
+                        Text.Contains(OutageType, "PLANNED") and not ReportUnplanned
+                in
+                    (CommentUnplanned and ReportPlanned and not ReportUnplanned)
+                    or (
+                        fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                        and ReportUnplanned
+                        and not ReportPlanned
+                    ),
+            type logical
+        ),
+
+    AddedClosureClean =
+        Table.AddColumn(
+            AddedTypeMismatchFlag,
+            "closure_code_clean",
+            each fn_clean_text(Record.FieldOrDefault(_, "closure_code", "")),
+            type text
+        ),
+
+    AddedCompletionClean =
+        Table.AddColumn(
+            AddedClosureClean,
+            "completion_code_clean",
+            each fn_clean_text(Record.FieldOrDefault(_, "completion_code", "")),
+            type text
+        ),
+
+    AddedClosureSuccessFlag =
+        Table.AddColumn(
+            AddedCompletionClean,
+            "closure_success_flag",
+            each
+                Text.Contains(Record.FieldOrDefault(_, "closure_code_clean", ""), "SUCCESS")
+                or Text.Contains(Record.FieldOrDefault(_, "completion_code_clean", ""), "SUCCESS")
+                or Text.Contains(Record.FieldOrDefault(_, "closure_code_clean", ""), "DONE")
+                or Text.Contains(Record.FieldOrDefault(_, "completion_code_clean", ""), "DONE")
+                or Text.Contains(Record.FieldOrDefault(_, "closure_code_clean", ""), "COMPLETE")
+                or Text.Contains(Record.FieldOrDefault(_, "completion_code_clean", ""), "COMPLETE"),
+            type logical
+        ),
+
+    AddedNotImplementedOrCancelledFlag =
+        Table.AddColumn(
+            AddedClosureSuccessFlag,
+            "not_implemented_or_cancelled_flag",
+            each
+                let
+                    ClosureClean =
+                        Record.FieldOrDefault(_, "closure_code_clean", ""),
+                    CompletionClean =
+                        Record.FieldOrDefault(_, "completion_code_clean", ""),
+                    CombinedText =
+                        fn_clean_text(
+                            TextValue(Record.FieldOrDefault(_, "closing_comment", ""))
+                            & " "
+                            & TextValue(Record.FieldOrDefault(_, "review_result", ""))
+                            & " "
+                            & ClosureClean
+                            & " "
+                            & CompletionClean
+                        )
+                in
+                    Text.Contains(ClosureClean, "CANCEL")
+                    or Text.Contains(CompletionClean, "CANCEL")
+                    or Text.Contains(ClosureClean, "FAIL")
+                    or Text.Contains(CompletionClean, "FAIL")
+                    or Text.Contains(CombinedText, "CANCEL")
+                    or Text.Contains(CombinedText, "POSTPON")
+                    or Text.Contains(CombinedText, "NOT DONE")
+                    or Text.Contains(CombinedText, "NOT IMPLEMENTED")
+                    or Text.Contains(CombinedText, "ROLLBACK")
+                    or Text.Contains(CombinedText, "ROLLED BACK"),
+            type logical
+        ),
+
+    AddedWrongClosureCodeFlag =
+        Table.AddColumn(
+            AddedNotImplementedOrCancelledFlag,
+            "wrong_closure_code_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "closure_success_flag", false))
+                and fn_safe_logical(Record.FieldOrDefault(_, "bad_closure_text_flag", false)),
+            type logical
+        ),
+
+    AddedHardGovernanceViolationFlag =
+        Table.AddColumn(
+            AddedWrongClosureCodeFlag,
+            "hard_governance_violation_flag",
+            each
+                fn_safe_logical(Record.FieldOrDefault(_, "combined_missing_outage_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false))
+                or fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false)),
+            type logical
+        ),
+
+    AddedFinalGovernanceViolationFlag =
+        Table.AddColumn(
+            AddedHardGovernanceViolationFlag,
+            "final_governance_violation_flag",
+            each fn_safe_logical(Record.FieldOrDefault(_, "hard_governance_violation_flag", false)),
+            type logical
+        ),
+
+    AddedFinalAuditStatus =
+        Table.AddColumn(
+            AddedFinalGovernanceViolationFlag,
+            "final_audit_status",
+            each
+                if fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false)) then "Wrong Closure Code"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false)) then "Actual Outage Conflicts With No-Outage Comment"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false)) then "Unplanned Outage Missing"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false)) then "Actual Outage Not Reported"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false)) then "Comment / Review Outage Not Reported"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false)) then "Actual Outage Without Scheduled Window"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false)) then "Actual Outage Outside Approved Window"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false)) then "Actual vs Report Duration Mismatch"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false)) then "Actual / Comment / Review / Report Duration Mismatch"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false)) then "Planned / Unplanned Type Mismatch"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "planned_outage_wrong_report_flag", false)) then "Planned Outage Wrong/Missing Report"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false)) then "Not Implemented / Cancelled - Review Only"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false)) then "Actual Outage Duration Suspect - Review Only"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "schedule_vs_report_duration_mismatch_flag", false)) then "Schedule vs Report Duration Mismatch - Review Only"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_report_without_cr_outage_flag", false)) then "Outage Report Exists Without CR Outage Evidence"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_without_actual_or_report_flag", false)) then "Scheduled Outage Without Actual/Report Evidence"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "ambiguous_outage_text_flag", false)) then "Ambiguous Outage Text Requires Manual Review"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_text_without_duration_flag", false)) then "Outage Text Without Duration Requires Review"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_duration_suspect_flag", false)) then "Suspect Outage Report Duration"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "duplicate_cr_flag", false)) then "Duplicate CR Issue"
+                else "Compliant",
+            type text
+        ),
+
+    AddedGovernanceRiskLevel =
+        Table.AddColumn(
+            AddedFinalAuditStatus,
+            "governance_risk_level",
+            each
+                if
+                    fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false))
+                then "Critical Risk"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false))
+                then "High Risk"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "planned_outage_wrong_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "schedule_vs_report_duration_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "ambiguous_outage_text_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_text_without_duration_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_report_without_cr_outage_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_without_actual_or_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "duplicate_cr_flag", false))
+                then "Medium Risk"
+                else "Compliant",
+            type text
+        ),
+
+    AddedFinalRecommendation =
+        Table.AddColumn(
+            AddedGovernanceRiskLevel,
+            "final_recommendation",
+            each
+                if fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false)) then
+                    "Closure/Completion code is inconsistent with closing or review text. Correct closure coding based on actual implementation result."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false)) then
+                    "Actual outage exists in CR timing fields, but closing/review comment says no outage. Validate actual outage fields and correct comments or timing fields."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false)) then
+                    "High-risk violation: actual outage exists but no valid outage report duration exists. Validate and update outage report immediately."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false)) then
+                    "High-risk violation: unplanned outage text exists but no valid outage report duration exists. Validate unplanned impact and update the outage report."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false)) then
+                    "Comment/review contains valid outage evidence, but outage report has no valid duration. Validate and update outage report."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false)) then
+                    "Actual outage exists without scheduled outage window. Validate whether this was approved or should be treated as unplanned."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false)) then
+                    "Actual outage was outside the approved scheduled window. Validate schedule approval and actual outage timestamps."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false)) then
+                    "Actual outage duration differs from selected outage report duration. Validate source of truth and correct inaccurate value."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false)) then
+                    "Actual outage, comment/review duration, and outage report duration are not aligned. Validate the correct duration and correct source fields."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false)) then
+                    "Planned/unplanned classification differs between CR evidence and outage report. Validate outage type and correct CR or outage report classification."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "planned_outage_wrong_report_flag", false)) then
+                    "Scheduled outage exists and actual/comment evidence shows missing or mismatched outage report. Validate the outage report."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false)) then
+                    "CR is cancelled, failed, postponed, or not implemented. Keep it as review-only unless outage evidence confirms a governance violation."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false)) then
+                    "Actual outage duration differs from outage report, but comment/review duration matches the outage report. Validate Main Source actual outage fields before treating this as outage report violation."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "schedule_vs_report_duration_mismatch_flag", false)) then
+                    "Scheduled outage duration differs from outage report duration. This is a review indicator only; do not treat it as violation unless actual outage evidence confirms mismatch."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_report_without_cr_outage_flag", false)) then
+                    "Outage report has valid duration but CR has no outage evidence. Validate CR linkage and outage report relation to CR."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_without_actual_or_report_flag", false)) then
+                    "Scheduled outage exists, but no actual outage, comment evidence, or outage report duration exists. Confirm whether scheduled outage was unused or missing documentation."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "ambiguous_outage_text_flag", false)) then
+                    "No-outage wording conflicts with real outage evidence from actual outage, outage report, or unplanned text. Manual validation is required."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_text_without_duration_flag", false)) then
+                    "Comment mentions outage but does not include duration. Add/validate outage duration if outage occurred."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_duration_suspect_flag", false)) then
+                    "Outage report duration is zero or above the reasonability cap. Validate Original Event/Clearance times and raw duration."
+                else if fn_safe_logical(Record.FieldOrDefault(_, "duplicate_cr_flag", false)) then
+                    "Duplicate CR record detected. Confirm whether duplicates should be consolidated."
+                else
+                    "No governance violation detected.",
+            type text
+        ),
+
+    AddedClosureRecommendationCode =
+        Table.AddColumn(
+            AddedFinalRecommendation,
+            "closure_recommendation_code",
+            each
+                let
+                    CombinedText =
+                        Text.Lower(
+                            TextValue(Record.FieldOrDefault(_, "closing_comment", ""))
+                            & " "
+                            & TextValue(Record.FieldOrDefault(_, "review_result", ""))
+                            & " "
+                            & TextValue(Record.FieldOrDefault(_, "closure_code", ""))
+                            & " "
+                            & TextValue(Record.FieldOrDefault(_, "completion_code", ""))
+                        ),
+                    IsCancelled =
+                        Text.Contains(CombinedText, "cancel")
+                        or Text.Contains(CombinedText, "cancelled")
+                        or Text.Contains(CombinedText, "canceled")
+                        or Text.Contains(CombinedText, "postponed")
+                        or Text.Contains(CombinedText, "not done")
+                        or Text.Contains(CombinedText, "not implemented"),
+                    IsFailed =
+                        Text.Contains(CombinedText, "failed")
+                        or Text.Contains(CombinedText, "failure")
+                        or Text.Contains(CombinedText, "rollback")
+                        or Text.Contains(CombinedText, "rolled back")
+                        or Text.Contains(CombinedText, "unsuccessful")
+                        or Text.Contains(CombinedText, "not successful")
+                in
+                    if IsCancelled then "Cancelled"
+                    else if IsFailed then "Failed"
+                    else if
+                        fn_safe_logical(Record.FieldOrDefault(_, "final_governance_violation_flag", false))
+                        or Record.FieldOrDefault(_, "final_audit_status", "") <> "Compliant"
+                    then "Successful with problem"
+                    else "Successful",
+            type text
+        ),
+
+    AddedDurationGapActualVsReportSeconds =
+        Table.AddColumn(
+            AddedClosureRecommendationCode,
+            "duration_gap_actual_vs_report_seconds",
+            each
+                let
+                    ActualDur = fn_safe_number(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+                    ReportDur = fn_safe_number(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0))
+                in
+                    if ActualDur > 0 and ReportDur > 0 then ActualDur - ReportDur else 0,
+            Int64.Type
+        ),
+
+    AddedDurationGapActualVsReportText =
+        Table.AddColumn(
+            AddedDurationGapActualVsReportSeconds,
+            "duration_gap_actual_vs_report_text",
+            each
+                let
+                    Gap = fn_safe_number(Record.FieldOrDefault(_, "duration_gap_actual_vs_report_seconds", 0)),
+                    Sign = if Gap < 0 then "-" else "",
+                    AbsGap = Number.Abs(Gap)
+                in
+                    Sign & fn_seconds_to_hms(AbsGap),
+            type text
+        ),
+
+    AddedEarlyStartSeconds =
+        Table.AddColumn(
+            AddedDurationGapActualVsReportText,
+            "early_start_seconds",
+            each
+                let
+                    ActualStart = Record.FieldOrDefault(_, "actual_outage_start", null),
+                    SchedStart = Record.FieldOrDefault(_, "sched_outage_start", null)
+                in
+                    if ActualStart <> null and SchedStart <> null and ActualStart < SchedStart
+                    then Number.RoundDown(Duration.TotalSeconds(SchedStart - ActualStart))
+                    else 0,
+            Int64.Type
+        ),
+
+    AddedLateEndSeconds =
+        Table.AddColumn(
+            AddedEarlyStartSeconds,
+            "late_end_seconds",
+            each
+                let
+                    ActualEnd = Record.FieldOrDefault(_, "actual_outage_end", null),
+                    SchedEnd = Record.FieldOrDefault(_, "sched_outage_end", null)
+                in
+                    if ActualEnd <> null and SchedEnd <> null and ActualEnd > SchedEnd
+                    then Number.RoundDown(Duration.TotalSeconds(ActualEnd - SchedEnd))
+                    else 0,
+            Int64.Type
+        ),
+
+    AddedOutsideScheduleGapSeconds =
+        Table.AddColumn(
+            AddedLateEndSeconds,
+            "outside_schedule_gap_seconds",
+            each
+                fn_safe_number(Record.FieldOrDefault(_, "early_start_seconds", 0))
+                + fn_safe_number(Record.FieldOrDefault(_, "late_end_seconds", 0)),
+            Int64.Type
+        ),
+
+    AddedOutsideScheduleGapText =
+        Table.AddColumn(
+            AddedOutsideScheduleGapSeconds,
+            "outside_schedule_gap_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "outside_schedule_gap_seconds", 0)),
+            type text
+        ),
+
+    AddedFinalManagementAction =
+        Table.AddColumn(
+            AddedOutsideScheduleGapText,
+            "final_management_action",
+            each
+                if fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false)) then "Correct Closure Code"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false))
+                then "Update Outage Report"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false)) then "Correct Comment / Actual Timing"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false))
+                then "Validate Schedule Approval"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "schedule_vs_report_duration_mismatch_flag", false))
+                then "Validate Duration Mismatch"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false)) then "Correct Planned/Unplanned Classification"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false)) then "Review Implementation Closure"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "ambiguous_outage_text_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_text_without_duration_flag", false))
+                then "Manual Data Quality Review"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "outage_report_without_cr_outage_flag", false)) then "Validate Unlinked Outage Report"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_without_actual_or_report_flag", false)) then "Validate Scheduled Outage Evidence"
+                else if fn_safe_logical(Record.FieldOrDefault(_, "final_governance_violation_flag", false)) then "Manual Governance Review"
+                else "Accepted / No Action",
+            type text
+        ),
+
+    AddedRecommendedActionOwner =
+        Table.AddColumn(
+            AddedFinalManagementAction,
+            "recommended_action_owner",
+            each
+                let Action = Record.FieldOrDefault(_, "final_management_action", "")
+                in
+                    if Action = "Update Outage Report" then "NOC / Outage Reporting Owner"
+                    else if Action = "Correct Closure Code" then "Change Owner / Governance"
+                    else if Action = "Correct Comment / Actual Timing" then "Change Owner / Governance"
+                    else if Action = "Validate Schedule Approval" then "Change Owner / CAB"
+                    else if Action = "Validate Duration Mismatch" then "Outage Reporting Owner / Change Owner"
+                    else if Action = "Correct Planned/Unplanned Classification" then "Outage Reporting Owner / Governance"
+                    else if Action = "Review Implementation Closure" then "Change Owner"
+                    else if Action = "Manual Data Quality Review" then "Governance Data Quality"
+                    else if Action = "Validate Unlinked Outage Report" then "NOC / Outage Reporting Owner"
+                    else if Action = "Validate Scheduled Outage Evidence" then "Change Owner / Governance"
+                    else if Action = "Manual Governance Review" then "Governance"
+                    else "No Action",
+            type text
+        ),
+
+    AddedManualReviewPriority =
+        Table.AddColumn(
+            AddedRecommendedActionOwner,
+            "manual_review_priority",
+            each
+                if
+                    fn_safe_logical(Record.FieldOrDefault(_, "wrong_closure_code_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "unplanned_missing_outage_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_comment_no_outage_conflict_flag", false))
+                then "P1 - Critical"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_missing_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_without_schedule_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_outside_schedule_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_vs_report_duration_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_comment_review_report_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false))
+                then "P2 - High"
+                else if
+                    fn_safe_logical(Record.FieldOrDefault(_, "planned_outage_wrong_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "schedule_vs_report_duration_mismatch_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_duration_suspect_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "ambiguous_outage_text_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "comment_review_outage_text_without_duration_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "outage_report_without_cr_outage_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "scheduled_outage_without_actual_or_report_flag", false))
+                    or fn_safe_logical(Record.FieldOrDefault(_, "duplicate_cr_flag", false))
+                then "P3 - Medium / Data Quality"
+                else "P4 - Accepted",
+            type text
+        ),
+
+    AddedPlanDurationText =
+        Table.AddColumn(
+            AddedManualReviewPriority,
+            "plan_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "plan_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedImplementationDurationText =
+        Table.AddColumn(
+            AddedPlanDurationText,
+            "implementation_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "implementation_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedSchedDurationText =
+        Table.AddColumn(
+            AddedImplementationDurationText,
+            "sched_outage_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedActualDurationText =
+        Table.AddColumn(
+            AddedSchedDurationText,
+            "actual_outage_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedReportDurationText =
+        Table.AddColumn(
+            AddedActualDurationText,
+            "outage_report_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedReportMaxDurationText =
+        Table.AddColumn(
+            AddedReportDurationText,
+            "outage_report_max_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "outage_report_max_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedReportEventDurationText =
+        Table.AddColumn(
+            AddedReportMaxDurationText,
+            "outage_report_event_window_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "outage_report_event_window_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedClosingDurationText =
+        Table.AddColumn(
+            AddedReportEventDurationText,
+            "closing_comment_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "closing_comment_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedReviewDurationText =
+        Table.AddColumn(
+            AddedClosingDurationText,
+            "review_result_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "review_result_duration_seconds", 0)),
+            type text
+        ),
+
+    AddedCommentReviewDurationText =
+        Table.AddColumn(
+            AddedReviewDurationText,
+            "comment_review_duration_text",
+            each fn_seconds_to_hms(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0)),
+            type text
+        ),
+
+    FinalColumns =
+        Table.SelectColumns(
+            AddedCommentReviewDurationText,
+            {
+                "cr_id",
+                "category",
+                "subcategory",
+                "assign_dept",
+                "requested_by",
+                "location",
+                "current_phase",
+                "brief_description",
+                "display_name",
+                "closure_code",
+                "completion_code",
+                "closing_comment",
+                "review_result",
+                "planned_start",
+                "planned_end",
+                "implementation_start",
+                "implementation_end",
+                "sched_outage_start",
+                "sched_outage_end",
+                "actual_outage_start",
+                "actual_outage_end",
+                "plan_duration_text",
+                "implementation_duration_text",
+                "sched_outage_duration_text",
+                "actual_outage_duration_text",
+                "outage_report_duration_text",
+                "outage_report_max_duration_text",
+                "outage_report_event_window_duration_text",
+                "closing_comment_duration_text",
+                "review_result_duration_text",
+                "comment_review_duration_text",
+                "plan_duration_seconds",
+                "implementation_duration_seconds",
+                "sched_outage_duration_seconds",
+                "actual_outage_duration_seconds",
+                "outage_report_selected_duration_seconds",
+                "outage_report_max_duration_seconds",
+                "outage_report_total_duration_seconds",
+                "outage_report_event_window_duration_seconds",
+                "outage_report_duration_seconds",
+                "closing_comment_duration_seconds",
+                "review_result_duration_seconds",
+                "comment_review_duration_seconds",
+                "closing_comment_outage_text_class",
+                "review_comment_outage_text_class",
+                "closing_comment_outage_keyword_flag",
+                "review_comment_outage_keyword_flag",
+                "closing_comment_outage_flag",
+                "review_comment_outage_flag",
+                "closing_comment_no_outage_flag",
+                "review_comment_no_outage_flag",
+                "closing_comment_duration_evidence_flag",
+                "review_comment_duration_evidence_flag",
+                "closing_comment_unplanned_flag",
+                "review_comment_unplanned_flag",
+                "comment_review_outage_evidence_flag",
+                "comment_review_outage_flag",
+                "comment_review_outage_text_without_duration_flag",
+                "ambiguous_outage_text_flag",
+                "actual_outage_comment_no_outage_conflict_flag",
+                "outage_report_row_count",
+                "outage_report_row_exists_flag",
+                "outage_report_valid_duration_flag",
+                "outage_report_exists_flag",
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "affected_object_list",
+                "first_original_event_time",
+                "last_clearance_time",
+                "cr_match_status",
+                "source_row_count",
+                "duplicate_cr_flag",
+                "scheduled_outage_flag",
+                "actual_outage_flag",
+                "scheduled_outage_no_valid_report_check_flag",
+                "planned_outage_wrong_report_flag",
+                "actual_outage_missing_report_flag",
+                "comment_review_outage_missing_report_flag",
+                "unplanned_missing_outage_flag",
+                "combined_missing_outage_flag",
+                "actual_outage_duration_suspect_flag",
+                "actual_vs_report_duration_mismatch_flag",
+                "schedule_vs_report_duration_mismatch_flag",
+                "actual_comment_review_report_mismatch_flag",
+                "actual_outage_without_schedule_flag",
+                "actual_outage_outside_schedule_flag",
+                "actual_within_schedule_flag",
+                "outage_report_without_cr_outage_flag",
+                "scheduled_outage_without_actual_or_report_flag",
+                "planned_unplanned_type_mismatch_flag",
+                "outage_duration_suspect_flag",
+                "wrong_closure_code_flag",
+                "not_implemented_or_cancelled_flag",
+                "hard_governance_violation_flag",
+                "final_governance_violation_flag",
+                "final_audit_status",
+                "governance_risk_level",
+                "final_recommendation",
+                "closure_recommendation_code"
+            },
+            MissingField.UseNull
+        )
+in
+    FinalColumns
+
+==================================================
+QUERY NAME: fact_governance_audit_cr_summary
+==================================================
+let
+    Source0 = fact_governance_audit_master,
+
+    BoolCols = {
+        "duplicate_cr_flag",
+        "scheduled_outage_flag",
+        "actual_outage_flag",
+        "closing_comment_outage_keyword_flag",
+        "review_comment_outage_keyword_flag",
+        "closing_comment_outage_flag",
+        "review_comment_outage_flag",
+        "closing_comment_no_outage_flag",
+        "review_comment_no_outage_flag",
+        "closing_comment_duration_evidence_flag",
+        "review_comment_duration_evidence_flag",
+        "closing_comment_unplanned_flag",
+        "review_comment_unplanned_flag",
+        "comment_review_outage_evidence_flag",
+        "comment_review_outage_flag",
+        "comment_review_outage_text_without_duration_flag",
+        "ambiguous_outage_text_flag",
+        "actual_outage_comment_no_outage_conflict_flag",
+        "outage_report_row_exists_flag",
+        "outage_report_valid_duration_flag",
+        "outage_report_exists_flag",
+        "scheduled_outage_no_valid_report_check_flag",
+        "planned_outage_wrong_report_flag",
+        "actual_outage_missing_report_flag",
+        "comment_review_outage_missing_report_flag",
+        "unplanned_missing_outage_flag",
+        "combined_missing_outage_flag",
+        "actual_outage_duration_suspect_flag",
+        "actual_vs_report_duration_mismatch_flag",
+        "schedule_vs_report_duration_mismatch_flag",
+        "actual_comment_review_report_mismatch_flag",
+        "actual_outage_without_schedule_flag",
+        "actual_outage_outside_schedule_flag",
+        "actual_within_schedule_flag",
+        "outage_report_without_cr_outage_flag",
+        "scheduled_outage_without_actual_or_report_flag",
+        "planned_unplanned_type_mismatch_flag",
+        "outage_duration_suspect_flag",
+        "wrong_closure_code_flag",
+        "not_implemented_or_cancelled_flag",
+        "hard_governance_violation_flag",
+        "final_governance_violation_flag"
+    },
+
+    NumberCols = {
+        "plan_duration_seconds",
+        "implementation_duration_seconds",
+        "sched_outage_duration_seconds",
+        "actual_outage_duration_seconds",
+        "outage_report_selected_duration_seconds",
+        "outage_report_max_duration_seconds",
+        "outage_report_total_duration_seconds",
+        "outage_report_event_window_duration_seconds",
+        "outage_report_duration_seconds",
+        "closing_comment_duration_seconds",
+        "review_result_duration_seconds",
+        "comment_review_duration_seconds",
+        "duration_gap_actual_vs_report_seconds",
+        "early_start_seconds",
+        "late_end_seconds",
+        "outside_schedule_gap_seconds",
+        "outage_report_row_count",
+        "source_row_count"
+    },
+
+    RequiredTextCols = {
+        "governance_risk_level",
+        "final_audit_status",
+        "final_recommendation",
+        "closure_recommendation_code",
+        "duration_gap_actual_vs_report_text",
+        "outside_schedule_gap_text",
+        "final_management_action",
+        "recommended_action_owner",
+        "manual_review_priority"
+    },
+
+    ExistingCols = Table.ColumnNames(Source0),
+
+    AddedMissingBool =
+        List.Accumulate(
+            List.Difference(BoolCols, ExistingCols),
+            Source0,
+            (state, col) => Table.AddColumn(state, col, each false, type logical)
+        ),
+
+    AddedMissingNumber =
+        List.Accumulate(
+            List.Difference(NumberCols, Table.ColumnNames(AddedMissingBool)),
+            AddedMissingBool,
+            (state, col) => Table.AddColumn(state, col, each 0, type number)
+        ),
+
+    AddedMissingText =
+        List.Accumulate(
+            List.Difference(RequiredTextCols, Table.ColumnNames(AddedMissingNumber)),
+            AddedMissingNumber,
+            (state, col) => Table.AddColumn(state, col, each null, type nullable text)
+        ),
+
+    NormalizedBool =
+        Table.TransformColumns(
+            AddedMissingText,
+            List.Transform(
+                BoolCols,
+                each {_, each fn_safe_logical(_), type logical}
+            )
+        ),
+
+    NormalizedNumber =
+        Table.TransformColumns(
+            NormalizedBool,
+            List.Transform(
+                NumberCols,
+                each {_, each fn_safe_number(_), type number}
+            )
+        ),
+
+    RiskRank = (risk as nullable text) as number =>
+        if risk = "Critical Risk" then 1
+        else if risk = "High Risk" then 2
+        else if risk = "Medium Risk" then 3
+        else if risk = "Low Risk" then 4
+        else if risk = "Compliant" then 5
+        else 6,
+
+    AddedRiskRank =
+        Table.AddColumn(
+            NormalizedNumber,
+            "risk_rank",
+            each RiskRank([governance_risk_level]),
+            Int64.Type
+        ),
+
+    Buffered = Table.Buffer(AddedRiskRank),
+
+    Sorted =
+        Table.Sort(
+            Buffered,
+            {
+                {"cr_id", Order.Ascending},
+                {"risk_rank", Order.Ascending},
+                {"final_audit_status", Order.Ascending}
+            }
+        ),
+
+    BoolAggCols =
+        List.RemoveItems(
+            BoolCols,
+            {"duplicate_cr_flag"}
+        ),
+
+    NumberAggCols =
+        List.RemoveItems(
+            NumberCols,
+            {"source_row_count"}
+        ),
+
+    BoolAgg =
+        List.Transform(
+            BoolAggCols,
+            (c) => {c, (t as table) => List.AnyTrue(Table.Column(t, c)), type logical}
+        ),
+
+    NumberAgg =
+        List.Transform(
+            NumberAggCols,
+            (c) => {c, (t as table) => List.Max(Table.Column(t, c)), type number}
+        ),
+
+    GroupAgg =
+        List.Combine(
+            {
+                {
+                    {"base_record", each Table.FirstN(_, 1){0}, type record}
+                },
+                BoolAgg,
+                NumberAgg,
+                {
+                    {"source_row_count", each List.Max(List.Transform(Table.Column(_, "source_row_count"), each fn_safe_number(_))), Int64.Type},
+                    {"duplicate_cr_flag", each Table.RowCount(_) > 1 or List.AnyTrue(List.Transform(Table.Column(_, "duplicate_cr_flag"), each fn_safe_logical(_))), type logical},
+                    {"consolidated_status_list", each Text.Combine(List.Transform(List.Distinct(List.RemoveNulls([final_audit_status])), Text.From), " | "), type text},
+                    {"consolidated_recommendation_list", each Text.Combine(List.Transform(List.Distinct(List.RemoveNulls([final_recommendation])), Text.From), " | "), type text}
+                }
+            }
+        ),
+
+    Grouped =
+        Table.Group(
+            Sorted,
+            {"cr_id"},
+            GroupAgg,
+            GroupKind.Local
+        ),
+
+    AddedFinalRecord =
+        Table.AddColumn(
+            Grouped,
+            "final_record",
+            each
+                let
+                    Base =
+                        Record.RemoveFields(
+                            [base_record],
+                            {"risk_rank"},
+                            MissingField.Ignore
+                        ),
+
+                    Agg =
+                        Record.RemoveFields(
+                            _,
+                            {"base_record"},
+                            MissingField.Ignore
+                        )
+                in
+                    Record.Combine({Base, Agg}),
+            type record
+        ),
+
+    Final =
+        Table.FromRecords(AddedFinalRecord[final_record]),
+
+    RemovedRiskRank =
+        if Table.HasColumns(Final, {"risk_rank"})
+        then Table.RemoveColumns(Final, {"risk_rank"})
+        else Final
+in
+    RemovedRiskRank
+
+==================================================
+QUERY NAME: rpt_executive_summary
+==================================================
+let
+    Source0 = fact_governance_audit_cr_summary,
+
+    SafeLogical = (v as any) as logical =>
+        if v = null then false
+        else if Value.Is(v, type logical) then v
+        else
+            let
+                t = Text.Upper(Text.Trim(Text.From(v)))
+            in
+                t = "TRUE" or t = "1" or t = "YES" or t = "Y",
+
+    SafeNumber = (v as any) as number =>
+        try Number.From(v) otherwise 0,
+
+    SafeText = (v as any) as text =>
+        if v = null then "" else Text.Trim(Text.From(v)),
+
+    SecondsToHMS = (secondsValue as any) as text =>
+        let
+            N = SafeNumber(secondsValue),
+            TotalSeconds = Number.RoundDown(Number.Abs(N)),
+            Sign = if N < 0 then "-" else "",
+            H = Number.IntegerDivide(TotalSeconds, 3600),
+            M = Number.IntegerDivide(Number.Mod(TotalSeconds, 3600), 60),
+            S = Number.Mod(TotalSeconds, 60),
+            Result =
+                Sign
+                & Text.From(H)
+                & ":"
+                & Text.PadStart(Text.From(M), 2, "0")
+                & ":"
+                & Text.PadStart(Text.From(S), 2, "0")
+        in
+            Result,
+
+    EnsureBoolCols = {
+        "duplicate_cr_flag",
+        "scheduled_outage_flag",
+        "actual_outage_flag",
+        "outage_report_valid_duration_flag",
+        "planned_outage_wrong_report_flag",
+        "actual_outage_missing_report_flag",
+        "comment_review_outage_missing_report_flag",
+        "combined_missing_outage_flag",
+        "unplanned_missing_outage_flag",
+        "actual_outage_without_schedule_flag",
+        "actual_outage_outside_schedule_flag",
+        "actual_outage_comment_no_outage_conflict_flag",
+        "wrong_closure_code_flag",
+        "not_implemented_or_cancelled_flag",
+        "actual_outage_duration_suspect_flag",
+        "actual_vs_report_duration_mismatch_flag",
+        "schedule_vs_report_duration_mismatch_flag",
+        "actual_comment_review_report_mismatch_flag",
+        "ambiguous_outage_text_flag",
+        "comment_review_outage_text_without_duration_flag",
+        "outage_duration_suspect_flag",
+        "outage_report_without_cr_outage_flag",
+        "scheduled_outage_without_actual_or_report_flag",
+        "planned_unplanned_type_mismatch_flag",
+        "hard_governance_violation_flag",
+        "final_governance_violation_flag"
+    },
+
+    EnsureNumberCols = {
+        "sched_outage_duration_seconds",
+        "actual_outage_duration_seconds",
+        "outage_report_selected_duration_seconds",
+        "outage_report_max_duration_seconds",
+        "outage_report_total_duration_seconds",
+        "outage_report_event_window_duration_seconds",
+        "outage_report_duration_seconds",
+        "closing_comment_duration_seconds",
+        "review_result_duration_seconds",
+        "comment_review_duration_seconds",
+        "duration_gap_actual_vs_report_seconds",
+        "early_start_seconds",
+        "late_end_seconds",
+        "outside_schedule_gap_seconds"
+    },
+
+    AddedMissingBool =
+        List.Accumulate(
+            List.Difference(EnsureBoolCols, Table.ColumnNames(Source0)),
+            Source0,
+            (state, col) => Table.AddColumn(state, col, each false, type logical)
+        ),
+
+    AddedMissingNumber =
+        List.Accumulate(
+            List.Difference(EnsureNumberCols, Table.ColumnNames(AddedMissingBool)),
+            AddedMissingBool,
+            (state, col) => Table.AddColumn(state, col, each 0, type number)
+        ),
+
+    NormalizedBool =
+        Table.TransformColumns(
+            AddedMissingNumber,
+            List.Transform(
+                EnsureBoolCols,
+                each {_, each SafeLogical(_), type logical}
+            )
+        ),
+
+    NormalizedNumber =
+        Table.TransformColumns(
+            NormalizedBool,
+            List.Transform(
+                EnsureNumberCols,
+                each {_, each SafeNumber(_), type number}
+            )
+        ),
+
+    Source = Table.Buffer(NormalizedNumber),
+
+    TotalCRs = Table.RowCount(Source),
+
+    CountTrue = (colName as text) as number =>
+        if Table.HasColumns(Source, {colName})
+        then List.Count(List.Select(Table.Column(Source, colName), each SafeLogical(_)))
+        else 0,
+
+    CountCondition = (condition as function) as number =>
+        Table.RowCount(Table.SelectRows(Source, each condition(_))),
+
+    PercentText = (value as number, total as number) as text =>
+        if total = null or total = 0 then "0%"
+        else Text.From(Number.Round((value / total) * 100, 0)) & "%",
+
+    SumColumn = (colName as text) as number =>
+        if Table.HasColumns(Source, {colName})
+        then List.Sum(List.Transform(Table.Column(Source, colName), each SafeNumber(_)))
+        else 0,
+
+    DuplicateCRs = CountTrue("duplicate_cr_flag"),
+    ScheduledOutageCRs = CountTrue("scheduled_outage_flag"),
+    ActualOutageCRs = CountTrue("actual_outage_flag"),
+    ValidOutageReportCRs = CountTrue("outage_report_valid_duration_flag"),
+    PlannedWrongMissingReportCRs = CountTrue("planned_outage_wrong_report_flag"),
+    MissingBasedOnActualCRs = CountTrue("actual_outage_missing_report_flag"),
+    MissingBasedOnCommentReviewCRs = CountTrue("comment_review_outage_missing_report_flag"),
+    CombinedMissingCRs = CountTrue("combined_missing_outage_flag"),
+    UnplannedMissingCRs = CountTrue("unplanned_missing_outage_flag"),
+    ActualWithoutScheduleCRs = CountTrue("actual_outage_without_schedule_flag"),
+    ActualOutsideScheduleCRs = CountTrue("actual_outage_outside_schedule_flag"),
+    NoOutageConflictCRs = CountTrue("actual_outage_comment_no_outage_conflict_flag"),
+    WrongClosureCodeCRs = CountTrue("wrong_closure_code_flag"),
+    ActualDurationSuspectCRs = CountTrue("actual_outage_duration_suspect_flag"),
+    ActualVsReportMismatchCRs = CountTrue("actual_vs_report_duration_mismatch_flag"),
+    ActualCommentReviewReportMismatchCRs = CountTrue("actual_comment_review_report_mismatch_flag"),
+
+    DurationMismatchCRs =
+        CountCondition(
+            (r as record) =>
+                SafeLogical(Record.FieldOrDefault(r, "actual_vs_report_duration_mismatch_flag", false))
+                or SafeLogical(Record.FieldOrDefault(r, "actual_comment_review_report_mismatch_flag", false))
+        ),
+
+    ScheduleVsReportMismatchReviewOnlyCRs = CountTrue("schedule_vs_report_duration_mismatch_flag"),
+    AmbiguousCRs = CountTrue("ambiguous_outage_text_flag"),
+    OutageTextWithoutDurationCRs = CountTrue("comment_review_outage_text_without_duration_flag"),
+    SuspectReportDurationCRs = CountTrue("outage_duration_suspect_flag"),
+    OutageReportWithoutCROutageCRs = CountTrue("outage_report_without_cr_outage_flag"),
+    ScheduledWithoutActualOrReportCRs = CountTrue("scheduled_outage_without_actual_or_report_flag"),
+    PlannedUnplannedTypeMismatchCRs = CountTrue("planned_unplanned_type_mismatch_flag"),
+
+    NotImplementedCancelledReviewOnlyCRs =
+        CountCondition(
+            (r as record) =>
+                not SafeLogical(Record.FieldOrDefault(r, "final_governance_violation_flag", false))
+                and SafeLogical(Record.FieldOrDefault(r, "not_implemented_or_cancelled_flag", false))
+        ),
+
+    ViolationCRs = CountTrue("final_governance_violation_flag"),
+    NoHardViolationCRs = TotalCRs - ViolationCRs,
+
+    FullyCompliantCRs =
+        CountCondition(
+            (r as record) =>
+                not SafeLogical(Record.FieldOrDefault(r, "final_governance_violation_flag", false))
+                and not SafeLogical(Record.FieldOrDefault(r, "not_implemented_or_cancelled_flag", false))
+                and SafeText(Record.FieldOrDefault(r, "final_audit_status", "")) = "Compliant"
+                and SafeText(Record.FieldOrDefault(r, "governance_risk_level", "")) = "Compliant"
+        ),
+
+    NeedsReviewNoHardViolationCRs = NoHardViolationCRs - FullyCompliantCRs,
+
+    TotalScheduledDuration = SumColumn("sched_outage_duration_seconds"),
+    TotalActualDuration = SumColumn("actual_outage_duration_seconds"),
+    TotalSelectedReportDuration = SumColumn("outage_report_selected_duration_seconds"),
+    TotalMaxReportDuration = SumColumn("outage_report_max_duration_seconds"),
+    TotalEventWindowReportDuration = SumColumn("outage_report_event_window_duration_seconds"),
+    TotalActualVsReportGapDuration = SumColumn("duration_gap_actual_vs_report_seconds"),
+    TotalOutsideScheduleGapDuration = SumColumn("outside_schedule_gap_seconds"),
+
+    ActualReportGapCRs =
+        CountCondition((r as record) => SafeNumber(Record.FieldOrDefault(r, "duration_gap_actual_vs_report_seconds", 0)) <> 0),
+
+    OutsideScheduleGapCRs =
+        CountCondition((r as record) => SafeNumber(Record.FieldOrDefault(r, "outside_schedule_gap_seconds", 0)) > 0),
+
+    UpdateOutageReportActions =
+        CountCondition((r as record) => SafeText(Record.FieldOrDefault(r, "final_management_action", "")) = "Update Outage Report"),
+
+    CorrectClosureCodeActions =
+        CountCondition((r as record) => SafeText(Record.FieldOrDefault(r, "final_management_action", "")) = "Correct Closure Code"),
+
+    ValidateScheduleActions =
+        CountCondition((r as record) => SafeText(Record.FieldOrDefault(r, "final_management_action", "")) = "Validate Schedule Approval"),
+
+    ValidateDurationActions =
+        CountCondition((r as record) => SafeText(Record.FieldOrDefault(r, "final_management_action", "")) = "Validate Duration Mismatch"),
+
+    ManualDataQualityActions =
+        CountCondition((r as record) => SafeText(Record.FieldOrDefault(r, "final_management_action", "")) = "Manual Data Quality Review"),
+
+    SelectedVsScheduledPct =
+        if TotalScheduledDuration = 0 then "0%"
+        else Text.From(Number.Round((TotalSelectedReportDuration / TotalScheduledDuration) * 100, 0)) & "%",
+
+    ActualVsReportPct =
+        if TotalActualDuration = 0 then "0%"
+        else Text.From(Number.Round((TotalSelectedReportDuration / TotalActualDuration) * 100, 0)) & "%",
+
+    Result =
+        Table.FromRecords(
+            {
+                [
+                    KPI = "Total CRs Reviewed",
+                    Value = Text.From(TotalCRs),
+                    Percentage = "",
+                    Governance_Comment = "Total CRs included after month, assignment group, and duplicate-mode logic."
+                ],
+                [
+                    KPI = "Duplicate CRs",
+                    Value = Text.From(DuplicateCRs),
+                    Percentage = PercentText(DuplicateCRs, TotalCRs),
+                    Governance_Comment = "CRs repeated in Main Source requiring validation."
+                ],
+                [
+                    KPI = "CRs with Scheduled Outage",
+                    Value = Text.From(ScheduledOutageCRs),
+                    Percentage = PercentText(ScheduledOutageCRs, TotalCRs),
+                    Governance_Comment = "CRs having scheduled outage duration."
+                ],
+                [
+                    KPI = "CRs with Actual Outage",
+                    Value = Text.From(ActualOutageCRs),
+                    Percentage = PercentText(ActualOutageCRs, TotalCRs),
+                    Governance_Comment = "CRs having actual outage duration."
+                ],
+                [
+                    KPI = "CRs with Valid Outage Report Duration",
+                    Value = Text.From(ValidOutageReportCRs),
+                    Percentage = PercentText(ValidOutageReportCRs, TotalCRs),
+                    Governance_Comment = "CRs matched to outage report with valid selected duration."
+                ],
+                [
+                    KPI = "Planned Outage Wrong/Missing Report",
+                    Value = Text.From(PlannedWrongMissingReportCRs),
+                    Percentage = PercentText(PlannedWrongMissingReportCRs, ScheduledOutageCRs),
+                    Governance_Comment = "Scheduled outage exists and actual/comment evidence shows missing or mismatched valid outage report. Scheduled-vs-report duration difference alone is not counted as direct violation."
+                ],
+                [
+                    KPI = "Missing Outage Based on Actual Outage",
+                    Value = Text.From(MissingBasedOnActualCRs),
+                    Percentage = PercentText(MissingBasedOnActualCRs, ActualOutageCRs),
+                    Governance_Comment = "Actual outage exists but no valid outage report duration exists."
+                ],
+                [
+                    KPI = "Missing Outage Based on Closing/Review Evidence",
+                    Value = Text.From(MissingBasedOnCommentReviewCRs),
+                    Percentage = PercentText(MissingBasedOnCommentReviewCRs, TotalCRs),
+                    Governance_Comment = "Comment or review outage evidence exists but no valid outage report duration exists."
+                ],
+                [
+                    KPI = "Combined Missing Outage Violations",
+                    Value = Text.From(CombinedMissingCRs),
+                    Percentage = PercentText(CombinedMissingCRs, TotalCRs),
+                    Governance_Comment = "Combined missing outage violations across actual outage, comment/review evidence, and unplanned evidence."
+                ],
+                [
+                    KPI = "Unplanned Missing Outage Violations",
+                    Value = Text.From(UnplannedMissingCRs),
+                    Percentage = PercentText(UnplannedMissingCRs, TotalCRs),
+                    Governance_Comment = "Unplanned outage text exists but no valid outage report duration exists."
+                ],
+                [
+                    KPI = "Actual Outage Without Schedule",
+                    Value = Text.From(ActualWithoutScheduleCRs),
+                    Percentage = PercentText(ActualWithoutScheduleCRs, ActualOutageCRs),
+                    Governance_Comment = "Actual outage exists without scheduled outage window."
+                ],
+                [
+                    KPI = "Actual Outage Outside Schedule",
+                    Value = Text.From(ActualOutsideScheduleCRs),
+                    Percentage = PercentText(ActualOutsideScheduleCRs, ActualOutageCRs),
+                    Governance_Comment = "Actual outage exists outside scheduled outage window."
+                ],
+                [
+                    KPI = "Actual Outage Conflicts With No-Outage Comment",
+                    Value = Text.From(NoOutageConflictCRs),
+                    Percentage = PercentText(NoOutageConflictCRs, TotalCRs),
+                    Governance_Comment = "Actual outage duration exists, but closing/review comment says no outage."
+                ],
+                [
+                    KPI = "Wrong Closure Code",
+                    Value = Text.From(WrongClosureCodeCRs),
+                    Percentage = PercentText(WrongClosureCodeCRs, TotalCRs),
+                    Governance_Comment = "Closure or completion code conflicts with closing comment or review result."
+                ],
+                [
+                    KPI = "Duration Mismatch Cases",
+                    Value = Text.From(DurationMismatchCRs),
+                    Percentage = PercentText(DurationMismatchCRs, TotalCRs),
+                    Governance_Comment = "Mismatch across actual outage, comment/review duration, and selected outage report duration. Actual-duration suspect cases and scheduled-vs-report-only differences are excluded."
+                ],
+                [
+                    KPI = "Actual Outage Duration Suspect - Review Only",
+                    Value = Text.From(ActualDurationSuspectCRs),
+                    Percentage = PercentText(ActualDurationSuspectCRs, ActualOutageCRs),
+                    Governance_Comment = "Actual outage duration differs from outage report, but comment/review duration matches the outage report. Validate Main Source actual outage fields before marking as violation."
+                ],
+                [
+                    KPI = "Actual vs Report Duration Mismatch",
+                    Value = Text.From(ActualVsReportMismatchCRs),
+                    Percentage = PercentText(ActualVsReportMismatchCRs, ActualOutageCRs),
+                    Governance_Comment = "Actual outage duration differs from selected outage report duration after excluding actual-duration suspect cases."
+                ],
+                [
+                    KPI = "Actual / Comment / Review / Report Mismatch",
+                    Value = Text.From(ActualCommentReviewReportMismatchCRs),
+                    Percentage = PercentText(ActualCommentReviewReportMismatchCRs, TotalCRs),
+                    Governance_Comment = "Actual outage, comment/review duration, and outage report duration are not aligned after excluding actual-duration suspect cases."
+                ],
+                [
+                    KPI = "Schedule vs Report Duration Mismatch - Review Only",
+                    Value = Text.From(ScheduleVsReportMismatchReviewOnlyCRs),
+                    Percentage = PercentText(ScheduleVsReportMismatchReviewOnlyCRs, ScheduledOutageCRs),
+                    Governance_Comment = "Scheduled outage duration differs from outage report duration. This is a review indicator only and is not counted alone as a hard violation."
+                ],
+                [
+                    KPI = "Ambiguous Comment Cases",
+                    Value = Text.From(AmbiguousCRs),
+                    Percentage = PercentText(AmbiguousCRs, TotalCRs),
+                    Governance_Comment = "No-outage text conflicts with real outage evidence from actual outage, valid outage report, or unplanned text."
+                ],
+                [
+                    KPI = "Outage Text Without Duration",
+                    Value = Text.From(OutageTextWithoutDurationCRs),
+                    Percentage = PercentText(OutageTextWithoutDurationCRs, TotalCRs),
+                    Governance_Comment = "Outage is mentioned in comments or review, but duration is missing."
+                ],
+                [
+                    KPI = "Outage Report Without CR Outage Evidence",
+                    Value = Text.From(OutageReportWithoutCROutageCRs),
+                    Percentage = PercentText(OutageReportWithoutCROutageCRs, TotalCRs),
+                    Governance_Comment = "Outage report has valid duration, but CR has no scheduled, actual, or comment/review outage evidence."
+                ],
+                [
+                    KPI = "Scheduled Outage Without Actual/Report Evidence",
+                    Value = Text.From(ScheduledWithoutActualOrReportCRs),
+                    Percentage = PercentText(ScheduledWithoutActualOrReportCRs, ScheduledOutageCRs),
+                    Governance_Comment = "Scheduled outage exists, but no actual outage, comment evidence, or valid outage report duration exists."
+                ],
+                [
+                    KPI = "Planned / Unplanned Type Mismatch",
+                    Value = Text.From(PlannedUnplannedTypeMismatchCRs),
+                    Percentage = PercentText(PlannedUnplannedTypeMismatchCRs, TotalCRs),
+                    Governance_Comment = "Planned/unplanned classification differs between CR evidence and outage report. This is treated as a hard governance violation."
+                ],
+                [
+                    KPI = "Suspect Outage Report Duration",
+                    Value = Text.From(SuspectReportDurationCRs),
+                    Percentage = PercentText(SuspectReportDurationCRs, TotalCRs),
+                    Governance_Comment = "Outage report duration is zero or above reasonability cap."
+                ],
+                [
+                    KPI = "Total Selected Report Duration vs Scheduled Duration",
+                    Value = SecondsToHMS(TotalSelectedReportDuration) & " / " & SecondsToHMS(TotalScheduledDuration),
+                    Percentage = SelectedVsScheduledPct,
+                    Governance_Comment = "Selected report duration compared with scheduled outage duration. This is a management indicator, not direct violation logic."
+                ],
+                [
+                    KPI = "Total Selected Report Duration vs Actual Duration",
+                    Value = SecondsToHMS(TotalSelectedReportDuration) & " / " & SecondsToHMS(TotalActualDuration),
+                    Percentage = ActualVsReportPct,
+                    Governance_Comment = "Selected report duration compared with actual outage duration."
+                ],
+                [
+                    KPI = "Total Max Report Duration",
+                    Value = SecondsToHMS(TotalMaxReportDuration),
+                    Percentage = "",
+                    Governance_Comment = "Sum of maximum outage duration per CR."
+                ],
+                [
+                    KPI = "Total Event Window Report Duration",
+                    Value = SecondsToHMS(TotalEventWindowReportDuration),
+                    Percentage = "",
+                    Governance_Comment = "Sum of first Original Event Time to last Clearance Time duration per CR."
+                ],
+                [
+                    KPI = "Actual vs Report Duration Gap Cases",
+                    Value = Text.From(ActualReportGapCRs),
+                    Percentage = PercentText(ActualReportGapCRs, TotalCRs),
+                    Governance_Comment = "CRs where actual outage duration and selected outage report duration have a positive or negative gap."
+                ],
+                [
+                    KPI = "Total Actual vs Report Duration Gap",
+                    Value = SecondsToHMS(TotalActualVsReportGapDuration),
+                    Percentage = "",
+                    Governance_Comment = "Signed total of actual outage duration minus selected outage report duration across CRs."
+                ],
+                [
+                    KPI = "Outside Schedule Gap Cases",
+                    Value = Text.From(OutsideScheduleGapCRs),
+                    Percentage = PercentText(OutsideScheduleGapCRs, ActualOutageCRs),
+                    Governance_Comment = "CRs with early start or late end outside the approved scheduled outage window."
+                ],
+                [
+                    KPI = "Total Outside Schedule Gap Duration",
+                    Value = SecondsToHMS(TotalOutsideScheduleGapDuration),
+                    Percentage = "",
+                    Governance_Comment = "Total time outside approved schedule, calculated as early-start plus late-end seconds."
+                ],
+                [
+                    KPI = "Action - Update Outage Report",
+                    Value = Text.From(UpdateOutageReportActions),
+                    Percentage = PercentText(UpdateOutageReportActions, TotalCRs),
+                    Governance_Comment = "CRs where the primary management action is to create or correct the outage report."
+                ],
+                [
+                    KPI = "Action - Correct Closure Code",
+                    Value = Text.From(CorrectClosureCodeActions),
+                    Percentage = PercentText(CorrectClosureCodeActions, TotalCRs),
+                    Governance_Comment = "CRs where closure or completion coding should be corrected."
+                ],
+                [
+                    KPI = "Action - Validate Schedule Approval",
+                    Value = Text.From(ValidateScheduleActions),
+                    Percentage = PercentText(ValidateScheduleActions, TotalCRs),
+                    Governance_Comment = "CRs where actual outage timing must be checked against approved schedule/CAB approval."
+                ],
+                [
+                    KPI = "Action - Validate Duration Mismatch",
+                    Value = Text.From(ValidateDurationActions),
+                    Percentage = PercentText(ValidateDurationActions, TotalCRs),
+                    Governance_Comment = "CRs where actual, comment/review, or report durations need alignment."
+                ],
+                [
+                    KPI = "Action - Manual Data Quality Review",
+                    Value = Text.From(ManualDataQualityActions),
+                    Percentage = PercentText(ManualDataQualityActions, TotalCRs),
+                    Governance_Comment = "CRs with ambiguous text, suspect duration, or missing duration evidence requiring governance data-quality review."
+                ],
+                [
+                    KPI = "Not Implemented / Cancelled - Review Only",
+                    Value = Text.From(NotImplementedCancelledReviewOnlyCRs),
+                    Percentage = PercentText(NotImplementedCancelledReviewOnlyCRs, TotalCRs),
+                    Governance_Comment = "CRs without hard outage violation, but the activity was cancelled, failed, postponed, or not implemented. These should not be counted as fully compliant."
+                ],
+                [
+                    KPI = "Fully Compliant CRs",
+                    Value = Text.From(FullyCompliantCRs),
+                    Percentage = PercentText(FullyCompliantCRs, TotalCRs),
+                    Governance_Comment = "CRs with no hard violation and no review-only/data-quality issue."
+                ],
+                [
+                    KPI = "Needs Review / Data Quality - No Hard Violation",
+                    Value = Text.From(NeedsReviewNoHardViolationCRs),
+                    Percentage = PercentText(NeedsReviewNoHardViolationCRs, TotalCRs),
+                    Governance_Comment = "CRs without hard governance violation but still requiring review due to data-quality or review-only indicators."
+                ],
+                [
+                    KPI = "No Hard Violation / Accepted After Review",
+                    Value = Text.From(NoHardViolationCRs),
+                    Percentage = PercentText(NoHardViolationCRs, TotalCRs),
+                    Governance_Comment = "CRs without hard governance violation. This includes fully compliant CRs and review-only/data-quality cases."
+                ],
+                [
+                    KPI = "Violation Percentage",
+                    Value = Text.From(ViolationCRs),
+                    Percentage = PercentText(ViolationCRs, TotalCRs),
+                    Governance_Comment = "CRs having at least one hard governance violation."
+                ]
+            }
+        ),
+
+    Final =
+        Table.TransformColumnTypes(
+            Result,
+            {
+                {"KPI", type text},
+                {"Value", type text},
+                {"Percentage", type text},
+                {"Governance_Comment", type text}
+            }
+        )
+in
+    Final
+
+==================================================
+QUERY NAME: rpt_violation_details
+==================================================
+let
+    Source = fact_governance_audit_cr_summary,
+
+    FilteredViolations =
+        Table.SelectRows(
+            Source,
+            each fn_safe_logical(Record.FieldOrDefault(_, "final_governance_violation_flag", false)) = true
+        ),
+
+    AddedRiskRank =
+        Table.AddColumn(
+            FilteredViolations,
+            "risk_rank",
+            each
+                if Record.FieldOrDefault(_, "governance_risk_level", "") = "Critical Risk" then 1
+                else if Record.FieldOrDefault(_, "governance_risk_level", "") = "High Risk" then 2
+                else if Record.FieldOrDefault(_, "governance_risk_level", "") = "Medium Risk" then 3
+                else 4,
+            Int64.Type
+        ),
+
+    SortedRows =
+        Table.Sort(
+            AddedRiskRank,
+            {
+                {"risk_rank", Order.Ascending},
+                {"final_audit_status", Order.Ascending},
+                {"cr_id", Order.Ascending}
+            }
+        ),
+
+    FinalColumns =
+        Table.SelectColumns(
+            SortedRows,
+            {
+                "cr_id",
+                "assign_dept",
+                "requested_by",
+                "location",
+                "category",
+                "subcategory",
+                "current_phase",
+                "brief_description",
+                "display_name",
+                "closure_code",
+                "completion_code",
+                "closing_comment",
+                "review_result",
+                "planned_start",
+                "planned_end",
+                "sched_outage_start",
+                "sched_outage_end",
+                "actual_outage_start",
+                "actual_outage_end",
+                "sched_outage_duration_text",
+                "actual_outage_duration_text",
+                "outage_report_duration_text",
+                "closing_comment_duration_text",
+                "review_result_duration_text",
+                "comment_review_duration_text",
+                "outage_report_row_count",
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "cr_match_status",
+                "actual_outage_missing_report_flag",
+                "comment_review_outage_missing_report_flag",
+                "combined_missing_outage_flag",
+                "unplanned_missing_outage_flag",
+                "actual_outage_without_schedule_flag",
+                "actual_outage_outside_schedule_flag",
+                "actual_vs_report_duration_mismatch_flag",
+                "actual_comment_review_report_mismatch_flag",
+                "actual_outage_comment_no_outage_conflict_flag",
+                "planned_unplanned_type_mismatch_flag",
+                "wrong_closure_code_flag",
+                "hard_governance_violation_flag",
+                "final_governance_violation_flag",
+                "final_audit_status",
+                "governance_risk_level",
+                "final_management_action",
+                "recommended_action_owner",
+                "manual_review_priority",
+                "duration_gap_actual_vs_report_text",
+                "outside_schedule_gap_text",
+                "final_recommendation",
+                "closure_recommendation_code"
+            },
+            MissingField.UseNull
+        )
+in
+    FinalColumns
+
+==================================================
+QUERY NAME: rpt_violation_by_assignment_group
+==================================================
+let
+    Source = fact_governance_audit_cr_summary,
+
+    FilteredViolations =
+        Table.SelectRows(
+            Source,
+            each fn_safe_logical(Record.FieldOrDefault(_, "final_governance_violation_flag", false)) = true
+        ),
+
+    CountTrue = (tbl as table, colName as text) as number =>
+        if Table.HasColumns(tbl, {colName})
+        then List.Count(List.Select(Table.Column(tbl, colName), each fn_safe_logical(_)))
+        else 0,
+
+    TextValue = (v as any) as text =>
+        if v = null then "" else Text.From(v),
+
+    TotalHardViolations =
+        Table.RowCount(FilteredViolations),
+
+    Grouped =
+        Table.Group(
+            FilteredViolations,
+            {"assign_dept"},
+            {
+                {"total_violation_crs", each Table.RowCount(_), Int64.Type},
+                {"critical_risk_crs", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "governance_risk_level", "") = "Critical Risk")), Int64.Type},
+                {"high_risk_crs", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "governance_risk_level", "") = "High Risk")), Int64.Type},
+                {"medium_risk_crs", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "governance_risk_level", "") = "Medium Risk")), Int64.Type},
+                {"actual_outage_missing_report_crs", each CountTrue(_, "actual_outage_missing_report_flag"), Int64.Type},
+                {"comment_review_missing_report_crs", each CountTrue(_, "comment_review_outage_missing_report_flag"), Int64.Type},
+                {"combined_missing_outage_crs", each CountTrue(_, "combined_missing_outage_flag"), Int64.Type},
+                {"actual_without_schedule_crs", each CountTrue(_, "actual_outage_without_schedule_flag"), Int64.Type},
+                {"actual_outside_schedule_crs", each CountTrue(_, "actual_outage_outside_schedule_flag"), Int64.Type},
+                {"actual_vs_report_mismatch_crs", each CountTrue(_, "actual_vs_report_duration_mismatch_flag"), Int64.Type},
+                {"actual_comment_review_report_mismatch_crs", each CountTrue(_, "actual_comment_review_report_mismatch_flag"), Int64.Type},
+                {"no_outage_comment_conflict_crs", each CountTrue(_, "actual_outage_comment_no_outage_conflict_flag"), Int64.Type},
+                {"wrong_closure_code_crs", each CountTrue(_, "wrong_closure_code_flag"), Int64.Type},
+                {"planned_unplanned_type_mismatch_crs", each CountTrue(_, "planned_unplanned_type_mismatch_flag"), Int64.Type},
+                {"update_outage_report_actions", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "final_management_action", "") = "Update Outage Report")), Int64.Type},
+                {"correct_closure_code_actions", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "final_management_action", "") = "Correct Closure Code")), Int64.Type},
+                {"validate_schedule_approval_actions", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "final_management_action", "") = "Validate Schedule Approval")), Int64.Type},
+                {"validate_duration_mismatch_actions", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "final_management_action", "") = "Validate Duration Mismatch")), Int64.Type},
+                {"manual_data_quality_review_actions", each Table.RowCount(Table.SelectRows(_, each Record.FieldOrDefault(_, "final_management_action", "") = "Manual Data Quality Review")), Int64.Type},
+                {"action_owner_list", each Text.Combine(List.Distinct(List.Transform(List.RemoveNulls([recommended_action_owner]), each TextValue(_))), " | "), type text},
+                {"management_action_list", each Text.Combine(List.Distinct(List.Transform(List.RemoveNulls([final_management_action]), each TextValue(_))), " | "), type text},
+                {"sample_cr_list", each Text.Combine(List.FirstN(List.Transform(List.RemoveNulls([cr_id]), each TextValue(_)), 20), ", "), type text}
+            }
+        ),
+
+    AddedViolationShare =
+        Table.AddColumn(
+            Grouped,
+            "violation_share",
+            each
+                if TotalHardViolations = 0
+                then 0
+                else Number.Round([total_violation_crs] / TotalHardViolations, 4),
+            type number
+        ),
+
+    AddedViolationShareText =
+        Table.AddColumn(
+            AddedViolationShare,
+            "violation_share_text",
+            each Text.From(Number.Round([violation_share] * 100, 1)) & "%",
+            type text
+        ),
+
+    SortedRows =
+        Table.Sort(
+            AddedViolationShareText,
+            {
+                {"total_violation_crs", Order.Descending},
+                {"critical_risk_crs", Order.Descending},
+                {"high_risk_crs", Order.Descending}
+            }
+        )
+in
+    SortedRows
+
+==================================================
+QUERY NAME: rpt_cr_title_outage_audit
+==================================================
+let
+    Source0 = fact_governance_audit_cr_summary,
+
+    SafeLogical = (v as any) as logical =>
+        if v = null then false
+        else if Value.Is(v, type logical) then v
+        else
+            let
+                t = Text.Upper(Text.Trim(Text.From(v)))
+            in
+                t = "TRUE" or t = "1" or t = "YES" or t = "Y",
+
+    SafeNumber = (v as any) as number =>
+        try if v = null then 0 else Number.From(v) otherwise 0,
+
+    SafeText = (v as any) as text =>
+        if v = null then "" else Text.Trim(Text.From(v)),
+
+    NoOutageTextFlag = (closing as any, review as any) as logical =>
+        let
+            CombinedText =
+                " "
+                & Text.Upper(
+                    Text.Combine(
+                        List.Select(
+                            {
+                                try Text.From(closing) otherwise "",
+                                try Text.From(review) otherwise ""
+                            },
+                            each _ <> null
+                        ),
+                        " "
+                    )
+                )
+                & " ",
+            NormalizedText =
+                Text.Combine(
+                    List.Select(
+                        Text.SplitAny(CombinedText, "#(cr)#(lf)#(tab)"),
+                        each Text.Trim(_) <> ""
+                    ),
+                    " "
+                ),
+            HasNoOutage =
+                Text.Contains(NormalizedText, "WITHOUT OUTAGE")
+                or Text.Contains(NormalizedText, "WITHOUT ANY OUTAGE")
+                or Text.Contains(NormalizedText, "WITHOUT SERVICE OUTAGE")
+                or Text.Contains(NormalizedText, "WITHOUT NETWORK OUTAGE")
+                or Text.Contains(NormalizedText, "NO OUTAGE")
+                or Text.Contains(NormalizedText, "NO SERVICE OUTAGE")
+                or Text.Contains(NormalizedText, "NO NETWORK OUTAGE")
+                or Text.Contains(NormalizedText, "WITH NO OUTAGE")
+                or Text.Contains(NormalizedText, "WITHOUT IMPACT")
+                or Text.Contains(NormalizedText, "NO IMPACT")
+                or Text.Contains(NormalizedText, "NO SERVICE IMPACT")
+                or Text.Contains(NormalizedText, "WITHOUT SERVICE IMPACT")
+                or Text.Contains(NormalizedText, "NO DOWN")
+                or Text.Contains(NormalizedText, "WITHOUT DOWN")
+                or Text.Contains(NormalizedText, "WITHOUT DOWNTIME")
+                or Text.Contains(NormalizedText, "NO DOWNTIME")
+                or Text.Contains(NormalizedText, "NO INTERRUPTION")
+                or Text.Contains(NormalizedText, "WITHOUT INTERRUPTION")
+        in
+            HasNoOutage,
+
+
+    PercentText = (value as number, total as number) as text =>
+        if total = null or total = 0 then "0%"
+        else Text.From(Number.Round((value / total) * 100, 1)) & "%",
+
+    PercentNumber = (value as number, total as number) as number =>
+        if total = null or total = 0 then 0
+        else Number.Round((value / total) * 100, 1),
+
+    BoolCols = {
+        "scheduled_outage_flag",
+        "actual_outage_flag",
+        "comment_review_outage_flag",
+        "comment_review_outage_evidence_flag",
+        "closing_comment_outage_flag",
+        "review_comment_outage_flag",
+        "closing_comment_outage_keyword_flag",
+        "review_comment_outage_keyword_flag",
+        "closing_comment_no_outage_flag",
+        "review_comment_no_outage_flag",
+        "closing_comment_unplanned_flag",
+        "review_comment_unplanned_flag",
+        "outage_report_valid_duration_flag",
+        "actual_outage_missing_report_flag",
+        "comment_review_outage_missing_report_flag",
+        "combined_missing_outage_flag",
+        "planned_outage_wrong_report_flag",
+        "actual_outage_without_schedule_flag",
+        "actual_outage_outside_schedule_flag",
+        "actual_outage_comment_no_outage_conflict_flag",
+        "actual_outage_duration_suspect_flag",
+        "actual_vs_report_duration_mismatch_flag",
+        "schedule_vs_report_duration_mismatch_flag",
+        "actual_comment_review_report_mismatch_flag",
+        "planned_unplanned_type_mismatch_flag",
+        "outage_report_without_cr_outage_flag",
+        "scheduled_outage_without_actual_or_report_flag",
+        "outage_duration_suspect_flag",
+        "wrong_closure_code_flag",
+        "not_implemented_or_cancelled_flag",
+        "duplicate_cr_flag",
+        "hard_governance_violation_flag",
+        "final_governance_violation_flag"
+    },
+
+    NumberCols = {
+        "sched_outage_duration_seconds",
+        "actual_outage_duration_seconds",
+        "outage_report_selected_duration_seconds",
+        "outage_report_max_duration_seconds",
+        "outage_report_total_duration_seconds",
+        "outage_report_event_window_duration_seconds",
+        "closing_comment_duration_seconds",
+        "review_result_duration_seconds",
+        "comment_review_duration_seconds",
+        "outage_report_row_count",
+        "source_row_count"
+    },
+
+    TextCols = {
+        "cr_id",
+        "brief_description",
+        "assign_dept",
+        "requested_by",
+        "location",
+        "category",
+        "subcategory",
+        "display_name",
+        "closure_code",
+        "completion_code",
+        "closing_comment",
+        "review_result",
+        "outage_type_summary",
+        "incident_list",
+        "site_id_list",
+        "affected_object_list",
+        "cr_match_status",
+        "final_audit_status",
+        "governance_risk_level",
+        "final_recommendation",
+        "closure_recommendation_code",
+        "sched_outage_duration_text",
+        "actual_outage_duration_text",
+        "outage_report_duration_text",
+        "closing_comment_duration_text",
+        "review_result_duration_text",
+        "comment_review_duration_text"
+    },
+
+    AddedMissingBool =
+        List.Accumulate(
+            List.Difference(BoolCols, Table.ColumnNames(Source0)),
+            Source0,
+            (state, col) => Table.AddColumn(state, col, each false, type logical)
+        ),
+
+    AddedMissingNumber =
+        List.Accumulate(
+            List.Difference(NumberCols, Table.ColumnNames(AddedMissingBool)),
+            AddedMissingBool,
+            (state, col) => Table.AddColumn(state, col, each 0, type number)
+        ),
+
+    AddedMissingText =
+        List.Accumulate(
+            List.Difference(TextCols, Table.ColumnNames(AddedMissingNumber)),
+            AddedMissingNumber,
+            (state, col) => Table.AddColumn(state, col, each "", type text)
+        ),
+
+    NormalizedBool =
+        Table.TransformColumns(
+            AddedMissingText,
+            List.Transform(
+                BoolCols,
+                each {_, each SafeLogical(_), type logical}
+            )
+        ),
+
+    NormalizedNumber =
+        Table.TransformColumns(
+            NormalizedBool,
+            List.Transform(
+                NumberCols,
+                each {_, each SafeNumber(_), type number}
+            )
+        ),
+
+    NormalizedText =
+        Table.TransformColumns(
+            NormalizedNumber,
+            List.Transform(
+                TextCols,
+                each {_, each SafeText(_), type text}
+            )
+        ),
+
+    AddedActivityTitleKey =
+        Table.AddColumn(
+            NormalizedText,
+            "activity_title_key",
+            each
+                let
+                    TitleClean = fn_clean_text(Record.FieldOrDefault(_, "brief_description", ""))
+                in
+                    if TitleClean = "" then "NO TITLE / BLANK BRIEF DESCRIPTION"
+                    else Text.Start(TitleClean, 250),
+            type text
+        ),
+
+    AddedBlankTitleFlag =
+        Table.AddColumn(
+            AddedActivityTitleKey,
+            "blank_title_flag",
+            each [activity_title_key] = "NO TITLE / BLANK BRIEF DESCRIPTION",
+            type logical
+        ),
+
+    AddedScheduleEvidence =
+        Table.AddColumn(
+            AddedBlankTitleFlag,
+            "schedule_outage_evidence_flag",
+            each
+                SafeLogical(Record.FieldOrDefault(_, "scheduled_outage_flag", false))
+                or SafeNumber(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)) > 0,
+            type logical
+        ),
+
+    AddedActualEvidence =
+        Table.AddColumn(
+            AddedScheduleEvidence,
+            "actual_outage_evidence_flag",
+            each
+                SafeLogical(Record.FieldOrDefault(_, "actual_outage_flag", false))
+                or SafeNumber(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) > 0,
+            type logical
+        ),
+
+    AddedNoOutageCommentEvidence =
+        Table.AddColumn(
+            AddedActualEvidence,
+            "no_outage_comment_evidence_flag",
+            each
+                SafeLogical(Record.FieldOrDefault(_, "closing_comment_no_outage_flag", false))
+                or SafeLogical(Record.FieldOrDefault(_, "review_comment_no_outage_flag", false))
+                or NoOutageTextFlag(
+                    Record.FieldOrDefault(_, "closing_comment", ""),
+                    Record.FieldOrDefault(_, "review_result", "")
+                ),
+            type logical
+        ),
+
+    AddedCommentOutageEvidence =
+        Table.AddColumn(
+            AddedNoOutageCommentEvidence,
+            "comment_outage_evidence_flag",
+            each
+                let
+                    NoOutageText =
+                        SafeLogical(Record.FieldOrDefault(_, "no_outage_comment_evidence_flag", false)),
+                    CommentFlag =
+                        SafeLogical(Record.FieldOrDefault(_, "comment_review_outage_flag", false))
+                        or SafeLogical(Record.FieldOrDefault(_, "comment_review_outage_evidence_flag", false))
+                        or SafeLogical(Record.FieldOrDefault(_, "closing_comment_outage_flag", false))
+                        or SafeLogical(Record.FieldOrDefault(_, "review_comment_outage_flag", false))
+                        or SafeLogical(Record.FieldOrDefault(_, "closing_comment_outage_keyword_flag", false))
+                        or SafeLogical(Record.FieldOrDefault(_, "review_comment_outage_keyword_flag", false)),
+                    CommentDuration =
+                        SafeNumber(Record.FieldOrDefault(_, "comment_review_duration_seconds", 0))
+                in
+                    (CommentFlag or CommentDuration > 0) and not NoOutageText,
+            type logical
+        ),
+
+    AddedReportEvidence =
+        Table.AddColumn(
+            AddedCommentOutageEvidence,
+            "outage_report_evidence_flag",
+            each
+                SafeLogical(Record.FieldOrDefault(_, "outage_report_valid_duration_flag", false))
+                or SafeNumber(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0)) > 0,
+            type logical
+        ),
+
+    AddedOutageEvidenceScore =
+        Table.AddColumn(
+            AddedReportEvidence,
+            "outage_evidence_score",
+            each
+                (if [schedule_outage_evidence_flag] then 1 else 0)
+                + (if [actual_outage_evidence_flag] then 1 else 0)
+                + (if [comment_outage_evidence_flag] then 1 else 0)
+                + (if [outage_report_evidence_flag] then 1 else 0),
+            Int64.Type
+        ),
+
+    AddedEvidenceSourceList =
+        Table.AddColumn(
+            AddedOutageEvidenceScore,
+            "outage_evidence_source_list",
+            each
+                let
+                    Sources =
+                        List.Select(
+                            {
+                                if [schedule_outage_evidence_flag] then "Schedule" else null,
+                                if [actual_outage_evidence_flag] then "Actual" else null,
+                                if [comment_outage_evidence_flag] then "Comment/Review" else null,
+                                if [outage_report_evidence_flag] then "Outage Report" else null,
+                                if [no_outage_comment_evidence_flag] then "No-Outage Comment" else null
+                            },
+                            each _ <> null
+                        )
+                in
+                    if List.Count(Sources) = 0 then "No Outage Evidence" else Text.Combine(Sources, " | "),
+            type text
+        ),
+
+    AddedRealOutageFlag =
+        Table.AddColumn(
+            AddedEvidenceSourceList,
+            "real_outage_evidence_flag",
+            each
+                [actual_outage_evidence_flag]
+                or [comment_outage_evidence_flag]
+                or [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedAllSourcesOutageFlag =
+        Table.AddColumn(
+            AddedRealOutageFlag,
+            "all_outage_sources_available_flag",
+            each
+                [schedule_outage_evidence_flag]
+                and [actual_outage_evidence_flag]
+                and [comment_outage_evidence_flag]
+                and [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario2 =
+        Table.AddColumn(
+            AddedAllSourcesOutageFlag,
+            "scenario_2_schedule_actual_no_outage_comment_report_outage_flag",
+            each
+                [schedule_outage_evidence_flag]
+                and [actual_outage_evidence_flag]
+                and [no_outage_comment_evidence_flag]
+                and [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario3 =
+        Table.AddColumn(
+            AddedScenario2,
+            "scenario_3_no_schedule_actual_no_outage_comment_no_report_flag",
+            each
+                not [schedule_outage_evidence_flag]
+                and [actual_outage_evidence_flag]
+                and [no_outage_comment_evidence_flag]
+                and not [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario4 =
+        Table.AddColumn(
+            AddedScenario3,
+            "scenario_4_no_schedule_comment_outage_no_report_flag",
+            each
+                not [schedule_outage_evidence_flag]
+                and [comment_outage_evidence_flag]
+                and not [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario5 =
+        Table.AddColumn(
+            AddedScenario4,
+            "scenario_5_no_schedule_comment_outage_report_outage_flag",
+            each
+                not [schedule_outage_evidence_flag]
+                and [comment_outage_evidence_flag]
+                and [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario6ReportWithoutCREvidence =
+        Table.AddColumn(
+            AddedScenario5,
+            "scenario_6_report_outage_without_cr_outage_evidence_flag",
+            each
+                [outage_report_evidence_flag]
+                and not [schedule_outage_evidence_flag]
+                and not [actual_outage_evidence_flag]
+                and not [comment_outage_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario7ActualNoCommentNoReport =
+        Table.AddColumn(
+            AddedScenario6ReportWithoutCREvidence,
+            "scenario_7_actual_outage_no_comment_no_report_flag",
+            each
+                [actual_outage_evidence_flag]
+                and not [comment_outage_evidence_flag]
+                and not [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario8ScheduledOnly =
+        Table.AddColumn(
+            AddedScenario7ActualNoCommentNoReport,
+            "scenario_8_scheduled_only_no_actual_comment_report_flag",
+            each
+                [schedule_outage_evidence_flag]
+                and not [actual_outage_evidence_flag]
+                and not [comment_outage_evidence_flag]
+                and not [outage_report_evidence_flag],
+            type logical
+        ),
+
+    AddedScenario9NoOutageConflict =
+        Table.AddColumn(
+            AddedScenario8ScheduledOnly,
+            "scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag",
+            each
+                [no_outage_comment_evidence_flag]
+                and (
+                    [actual_outage_evidence_flag]
+                    or [outage_report_evidence_flag]
+                ),
+            type logical
+        ),
+
+    AddedScenario10ActualDurationSuspect =
+        Table.AddColumn(
+            AddedScenario9NoOutageConflict,
+            "scenario_10_actual_duration_suspect_flag",
+            each SafeLogical(Record.FieldOrDefault(_, "actual_outage_duration_suspect_flag", false)),
+            type logical
+        ),
+
+    AddedScenario11TypeMismatch =
+        Table.AddColumn(
+            AddedScenario10ActualDurationSuspect,
+            "scenario_11_planned_unplanned_type_mismatch_flag",
+            each SafeLogical(Record.FieldOrDefault(_, "planned_unplanned_type_mismatch_flag", false)),
+            type logical
+        ),
+
+    AddedScenario12CancelledReview =
+        Table.AddColumn(
+            AddedScenario11TypeMismatch,
+            "scenario_12_not_implemented_cancelled_review_only_flag",
+            each
+                SafeLogical(Record.FieldOrDefault(_, "not_implemented_or_cancelled_flag", false))
+                and not SafeLogical(Record.FieldOrDefault(_, "final_governance_violation_flag", false)),
+            type logical
+        ),
+
+    AddedMissingReportAnyEvidence =
+        Table.AddColumn(
+            AddedScenario12CancelledReview,
+            "title_missing_report_any_outage_evidence_flag",
+            each
+                not [outage_report_evidence_flag]
+                and (
+                    [actual_outage_evidence_flag]
+                    or [comment_outage_evidence_flag]
+                ),
+            type logical
+        ),
+
+    AddedScheduleVsActualPlanningGap =
+        Table.AddColumn(
+            AddedMissingReportAnyEvidence,
+            "schedule_vs_actual_planning_gap_flag",
+            each
+                [schedule_outage_evidence_flag]
+                and [actual_outage_evidence_flag]
+                and SafeNumber(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)) > 0
+                and SafeNumber(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) > 0
+                and SafeNumber(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)) > SafeNumber(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)) * 2,
+            type logical
+        ),
+
+    AddedActualEqualsScheduleButReportSmaller =
+        Table.AddColumn(
+            AddedScheduleVsActualPlanningGap,
+            "actual_equals_schedule_but_report_smaller_flag",
+            each
+                let
+                    SchedDur = SafeNumber(Record.FieldOrDefault(_, "sched_outage_duration_seconds", 0)),
+                    ActualDur = SafeNumber(Record.FieldOrDefault(_, "actual_outage_duration_seconds", 0)),
+                    ReportDur = SafeNumber(Record.FieldOrDefault(_, "outage_report_selected_duration_seconds", 0))
+                in
+                    SchedDur > 0
+                    and ActualDur > 0
+                    and ReportDur > 0
+                    and Number.Abs(SchedDur - ActualDur) <= 300
+                    and ActualDur > ReportDur * 2,
+            type logical
+        ),
+
+    AddedBlankCommentForOutage =
+        Table.AddColumn(
+            AddedActualEqualsScheduleButReportSmaller,
+            "blank_closing_or_review_for_outage_flag",
+            each
+                [real_outage_evidence_flag]
+                and (
+                    SafeText(Record.FieldOrDefault(_, "closing_comment", "")) = ""
+                    or SafeText(Record.FieldOrDefault(_, "review_result", "")) = ""
+                ),
+            type logical
+        ),
+
+    AddedClosureCodeBlank =
+        Table.AddColumn(
+            AddedBlankCommentForOutage,
+            "closure_code_blank_flag",
+            each SafeText(Record.FieldOrDefault(_, "closure_code", "")) = "",
+            type logical
+        ),
+
+    AddedCompletionCodeBlank =
+        Table.AddColumn(
+            AddedClosureCodeBlank,
+            "completion_code_blank_flag",
+            each SafeText(Record.FieldOrDefault(_, "completion_code", "")) = "",
+            type logical
+        ),
+
+    AddedAssignmentBlank =
+        Table.AddColumn(
+            AddedCompletionCodeBlank,
+            "blank_assignment_group_flag",
+            each SafeText(Record.FieldOrDefault(_, "assign_dept", "")) = "",
+            type logical
+        ),
+
+    AddedRequesterBlank =
+        Table.AddColumn(
+            AddedAssignmentBlank,
+            "blank_requester_flag",
+            each SafeText(Record.FieldOrDefault(_, "requested_by", "")) = "",
+            type logical
+        ),
+
+    AddedSiteMissingInReport =
+        Table.AddColumn(
+            AddedRequesterBlank,
+            "site_missing_in_outage_report_flag",
+            each [outage_report_evidence_flag] and SafeText(Record.FieldOrDefault(_, "site_id_list", "")) = "",
+            type logical
+        ),
+
+    AddedActivityCase =
+        Table.AddColumn(
+            AddedSiteMissingInReport,
+            "activity_title_audit_case",
+            each
+                if [scenario_3_no_schedule_actual_no_outage_comment_no_report_flag] then
+                    "Critical: No schedule + actual outage + no-outage comment + no report"
+                else if [scenario_2_schedule_actual_no_outage_comment_report_outage_flag] then
+                    "Conflict: Schedule + Actual + Report show outage, but comment says no outage"
+                else if [scenario_4_no_schedule_comment_outage_no_report_flag] then
+                    "Missing Report: No schedule + comment/review outage + no report"
+                else if [scenario_5_no_schedule_comment_outage_report_outage_flag] then
+                    "Unscheduled Outage Evidence: No schedule + comment/review and report show outage"
+                else if [scenario_7_actual_outage_no_comment_no_report_flag] then
+                    "Missing Evidence: Actual outage exists, but comment/report missing"
+                else if [scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag] then
+                    "Conflict: No-outage comment conflicts with actual/report outage evidence"
+                else if [scenario_11_planned_unplanned_type_mismatch_flag] then
+                    "Planned / Unplanned Classification Mismatch"
+                else if [scenario_6_report_outage_without_cr_outage_evidence_flag] then
+                    "Linkage Review: Outage report exists but CR has no outage evidence"
+                else if [scenario_10_actual_duration_suspect_flag] then
+                    "Actual Duration Suspect: Comment/Report match but actual differs"
+                else if [scenario_12_not_implemented_cancelled_review_only_flag] then
+                    "Not Implemented / Cancelled - Review Only"
+                else if [scenario_8_scheduled_only_no_actual_comment_report_flag] then
+                    "Scheduled Only: Outage window requested but no impact evidence"
+                else if [all_outage_sources_available_flag] then
+                    "Complete Outage Evidence: Schedule, actual, comment, and report available"
+                else if [real_outage_evidence_flag] then
+                    "Real Outage Evidence Found"
+                else
+                    "No Real Outage Evidence",
+            type text
+        ),
+
+    AddedActivityRecommendation =
+        Table.AddColumn(
+            AddedActivityCase,
+            "activity_title_recommendation",
+            each
+                if [scenario_3_no_schedule_actual_no_outage_comment_no_report_flag] then
+                    "Critical governance case. Validate whether this was unplanned outage. Actual outage exists without approved schedule and without outage report."
+                else if [scenario_2_schedule_actual_no_outage_comment_report_outage_flag] then
+                    "Correct closing/review comment or validate actual/report outage. Comment says no outage while actual/report show outage."
+                else if [scenario_4_no_schedule_comment_outage_no_report_flag] then
+                    "Comment/review indicates outage but no scheduled outage and no outage report. Validate and create/correct outage report if impact occurred."
+                else if [scenario_5_no_schedule_comment_outage_report_outage_flag] then
+                    "Outage occurred without scheduled outage request. Validate approval and classify as unplanned or missing schedule."
+                else if [scenario_7_actual_outage_no_comment_no_report_flag] then
+                    "Actual outage exists but no comment/report evidence. Validate actual outage field and update closure/outage reporting."
+                else if [scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag] then
+                    "No-outage comment conflicts with actual or outage report evidence. Correct the inaccurate source."
+                else if [scenario_11_planned_unplanned_type_mismatch_flag] then
+                    "Planned/unplanned classification differs between CR evidence and outage report. Validate outage type."
+                else if [scenario_6_report_outage_without_cr_outage_evidence_flag] then
+                    "Validate CR linkage in outage report. Outage report may be linked to wrong CR or CR fields/comments are incomplete."
+                else if [scenario_10_actual_duration_suspect_flag] then
+                    "Actual outage duration differs from report while comment/review matches report. Validate Main Source actual outage fields."
+                else if [scenario_12_not_implemented_cancelled_review_only_flag] then
+                    "CR is cancelled, failed, postponed, or not implemented. Keep as review-only unless outage evidence confirms violation."
+                else if [scenario_8_scheduled_only_no_actual_comment_report_flag] then
+                    "Scheduled outage was requested but no evidence of actual impact. Confirm whether outage window was unused or documentation is missing."
+                else if [all_outage_sources_available_flag] then
+                    "Outage evidence is complete. Validate duration alignment only."
+                else if [real_outage_evidence_flag] then
+                    "Real outage evidence exists. Review duration alignment and reporting completeness."
+                else
+                    "No outage evidence found for this CR title.",
+            type text
+        ),
+
+    AddedPriority =
+        Table.AddColumn(
+            AddedActivityRecommendation,
+            "activity_title_priority",
+            each
+                if [scenario_3_no_schedule_actual_no_outage_comment_no_report_flag] then 1
+                else if [scenario_2_schedule_actual_no_outage_comment_report_outage_flag] then 1
+                else if [scenario_4_no_schedule_comment_outage_no_report_flag] then 2
+                else if [scenario_5_no_schedule_comment_outage_report_outage_flag] then 2
+                else if [scenario_7_actual_outage_no_comment_no_report_flag] then 2
+                else if [scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag] then 2
+                else if [scenario_11_planned_unplanned_type_mismatch_flag] then 3
+                else if [scenario_6_report_outage_without_cr_outage_evidence_flag] then 3
+                else if [scenario_10_actual_duration_suspect_flag] then 4
+                else if [scenario_12_not_implemented_cancelled_review_only_flag] then 4
+                else if [scenario_8_scheduled_only_no_actual_comment_report_flag] then 4
+                else if [all_outage_sources_available_flag] then 5
+                else if [real_outage_evidence_flag] then 5
+                else 6,
+            Int64.Type
+        ),
+
+    CountTrueInTable = (tbl as table, colName as text) as number =>
+        if Table.HasColumns(tbl, {colName})
+        then List.Count(List.Select(Table.Column(tbl, colName), each SafeLogical(_)))
+        else 0,
+
+    SumNumberInTable = (tbl as table, colName as text) as number =>
+        if Table.HasColumns(tbl, {colName})
+        then List.Sum(List.Transform(Table.Column(tbl, colName), each SafeNumber(_)))
+        else 0,
+
+    TopTextInTable = (tbl as table, colName as text) as text =>
+        let
+            Values =
+                if Table.HasColumns(tbl, {colName})
+                then List.Select(List.Transform(Table.Column(tbl, colName), each SafeText(_)), each _ <> "")
+                else {},
+            DistinctValues = List.Distinct(Values),
+            CountRecords =
+                List.Transform(
+                    DistinctValues,
+                    (x as text) => [value = x, count = List.Count(List.Select(Values, each _ = x))]
+                ),
+            CountTable = Table.FromRecords(CountRecords),
+            Sorted =
+                if Table.RowCount(CountTable) = 0
+                then CountTable
+                else Table.Sort(CountTable, {{"count", Order.Descending}, {"value", Order.Ascending}}),
+            Result =
+                if Table.RowCount(Sorted) = 0
+                then ""
+                else Sorted{0}[value]
+        in
+            Result,
+
+    GroupedByTitle =
+        Table.Group(
+            AddedPriority,
+            {"activity_title_key"},
+            {
+                {"activity_title_cr_count", each Table.RowCount(_), Int64.Type},
+                {"activity_title_cr_list", each Text.Combine(List.FirstN(List.Transform(List.RemoveNulls([cr_id]), each Text.From(_)), 100), ", "), type text},
+
+                {"title_schedule_outage_count", each CountTrueInTable(_, "schedule_outage_evidence_flag"), Int64.Type},
+                {"title_actual_outage_count", each CountTrueInTable(_, "actual_outage_evidence_flag"), Int64.Type},
+                {"title_comment_outage_count", each CountTrueInTable(_, "comment_outage_evidence_flag"), Int64.Type},
+                {"title_no_outage_comment_count", each CountTrueInTable(_, "no_outage_comment_evidence_flag"), Int64.Type},
+                {"title_outage_report_count", each CountTrueInTable(_, "outage_report_evidence_flag"), Int64.Type},
+                {"title_real_outage_count", each CountTrueInTable(_, "real_outage_evidence_flag"), Int64.Type},
+                {"title_hard_violation_count", each CountTrueInTable(_, "final_governance_violation_flag"), Int64.Type},
+                {"title_missing_report_count", each CountTrueInTable(_, "title_missing_report_any_outage_evidence_flag"), Int64.Type},
+                {"title_planned_outage_wrong_report_count", each CountTrueInTable(_, "planned_outage_wrong_report_flag"), Int64.Type},
+                {"title_actual_outside_schedule_count", each CountTrueInTable(_, "actual_outage_outside_schedule_flag"), Int64.Type},
+                {"title_actual_duration_suspect_count", each CountTrueInTable(_, "actual_outage_duration_suspect_flag"), Int64.Type},
+                {"title_wrong_closure_count", each CountTrueInTable(_, "wrong_closure_code_flag"), Int64.Type},
+
+                {"title_sched_outage_duration_seconds_sum", each SumNumberInTable(_, "sched_outage_duration_seconds"), type number},
+                {"title_outage_report_max_duration_seconds_sum", each SumNumberInTable(_, "outage_report_max_duration_seconds"), type number},
+                {"title_outage_report_event_window_duration_seconds_sum", each SumNumberInTable(_, "outage_report_event_window_duration_seconds"), type number},
+
+                {"title_scenario_2_count", each CountTrueInTable(_, "scenario_2_schedule_actual_no_outage_comment_report_outage_flag"), Int64.Type},
+                {"title_scenario_3_count", each CountTrueInTable(_, "scenario_3_no_schedule_actual_no_outage_comment_no_report_flag"), Int64.Type},
+                {"title_scenario_4_count", each CountTrueInTable(_, "scenario_4_no_schedule_comment_outage_no_report_flag"), Int64.Type},
+                {"title_scenario_5_count", each CountTrueInTable(_, "scenario_5_no_schedule_comment_outage_report_outage_flag"), Int64.Type},
+                {"title_scenario_6_count", each CountTrueInTable(_, "scenario_6_report_outage_without_cr_outage_evidence_flag"), Int64.Type},
+                {"title_scenario_7_count", each CountTrueInTable(_, "scenario_7_actual_outage_no_comment_no_report_flag"), Int64.Type},
+                {"title_scenario_8_count", each CountTrueInTable(_, "scenario_8_scheduled_only_no_actual_comment_report_flag"), Int64.Type},
+                {"title_scenario_9_count", each CountTrueInTable(_, "scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag"), Int64.Type},
+                {"title_scenario_10_count", each CountTrueInTable(_, "scenario_10_actual_duration_suspect_flag"), Int64.Type},
+                {"title_scenario_11_count", each CountTrueInTable(_, "scenario_11_planned_unplanned_type_mismatch_flag"), Int64.Type},
+                {"title_scenario_12_count", each CountTrueInTable(_, "scenario_12_not_implemented_cancelled_review_only_flag"), Int64.Type},
+
+                {"title_top_assignment_group", each TopTextInTable(_, "assign_dept"), type text},
+                {"title_top_requester", each TopTextInTable(_, "requested_by"), type text},
+                {"title_top_location", each TopTextInTable(_, "location"), type text}
+            }
+        ),
+
+    AddedTitleRealOutageRate =
+        Table.AddColumn(
+            GroupedByTitle,
+            "title_real_outage_rate",
+            each PercentText([title_real_outage_count], [activity_title_cr_count]),
+            type text
+        ),
+
+    AddedTitleViolationRate =
+        Table.AddColumn(
+            AddedTitleRealOutageRate,
+            "title_hard_violation_rate",
+            each PercentText([title_hard_violation_count], [activity_title_cr_count]),
+            type text
+        ),
+
+    AddedTitlePattern =
+        Table.AddColumn(
+            AddedTitleViolationRate,
+            "title_governance_pattern",
+            each
+                if [activity_title_cr_count] > 1
+                    and [title_real_outage_count] > 0
+                    and [title_real_outage_count] < [activity_title_cr_count]
+                then "Mixed behavior: same title has outage and no-outage CRs"
+                else if [title_real_outage_count] = [activity_title_cr_count] and [activity_title_cr_count] > 1
+                then "Consistent outage activity"
+                else if [title_real_outage_count] = 0 and [activity_title_cr_count] > 1
+                then "Consistent no-outage activity"
+                else "Single CR title / no pattern",
+            type text
+        ),
+
+    MergedTitleStats =
+        Table.NestedJoin(
+            AddedPriority,
+            {"activity_title_key"},
+            AddedTitlePattern,
+            {"activity_title_key"},
+            "title_stats",
+            JoinKind.LeftOuter
+        ),
+
+    ExpandedTitleStats =
+        Table.ExpandTableColumn(
+            MergedTitleStats,
+            "title_stats",
+            {
+                "activity_title_cr_count",
+                "activity_title_cr_list",
+                "title_schedule_outage_count",
+                "title_actual_outage_count",
+                "title_comment_outage_count",
+                "title_no_outage_comment_count",
+                "title_outage_report_count",
+                "title_real_outage_count",
+                "title_hard_violation_count",
+                "title_missing_report_count",
+                "title_planned_outage_wrong_report_count",
+                "title_actual_outside_schedule_count",
+                "title_actual_duration_suspect_count",
+                "title_wrong_closure_count",
+                "title_sched_outage_duration_seconds_sum",
+                "title_outage_report_max_duration_seconds_sum",
+                "title_outage_report_event_window_duration_seconds_sum",
+                "title_scenario_2_count",
+                "title_scenario_3_count",
+                "title_scenario_4_count",
+                "title_scenario_5_count",
+                "title_scenario_6_count",
+                "title_scenario_7_count",
+                "title_scenario_8_count",
+                "title_scenario_9_count",
+                "title_scenario_10_count",
+                "title_scenario_11_count",
+                "title_scenario_12_count",
+                "title_top_assignment_group",
+                "title_top_requester",
+                "title_top_location",
+                "title_real_outage_rate",
+                "title_hard_violation_rate",
+                "title_governance_pattern"
+            },
+            {
+                "activity_title_cr_count",
+                "activity_title_cr_list",
+                "title_schedule_outage_count",
+                "title_actual_outage_count",
+                "title_comment_outage_count",
+                "title_no_outage_comment_count",
+                "title_outage_report_count",
+                "title_real_outage_count",
+                "title_hard_violation_count",
+                "title_missing_report_count",
+                "title_planned_outage_wrong_report_count",
+                "title_actual_outside_schedule_count",
+                "title_actual_duration_suspect_count",
+                "title_wrong_closure_count",
+                "title_sched_outage_duration_seconds_sum",
+                "title_outage_report_max_duration_seconds_sum",
+                "title_outage_report_event_window_duration_seconds_sum",
+                "title_scenario_2_count",
+                "title_scenario_3_count",
+                "title_scenario_4_count",
+                "title_scenario_5_count",
+                "title_scenario_6_count",
+                "title_scenario_7_count",
+                "title_scenario_8_count",
+                "title_scenario_9_count",
+                "title_scenario_10_count",
+                "title_scenario_11_count",
+                "title_scenario_12_count",
+                "title_top_assignment_group",
+                "title_top_requester",
+                "title_top_location",
+                "title_real_outage_rate",
+                "title_hard_violation_rate",
+                "title_governance_pattern"
+            }
+        ),
+
+    AddedTitleScheduleOutagePct =
+        Table.AddColumn(
+            ExpandedTitleStats,
+            "title_schedule_outage_pct",
+            each PercentNumber([title_schedule_outage_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleActualOutagePct =
+        Table.AddColumn(
+            AddedTitleScheduleOutagePct,
+            "title_actual_outage_pct",
+            each PercentNumber([title_actual_outage_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleCommentOutagePct =
+        Table.AddColumn(
+            AddedTitleActualOutagePct,
+            "title_comment_outage_pct",
+            each PercentNumber([title_comment_outage_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleNoOutageCommentPct =
+        Table.AddColumn(
+            AddedTitleCommentOutagePct,
+            "title_no_outage_comment_pct",
+            each PercentNumber([title_no_outage_comment_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleOutageReportPct =
+        Table.AddColumn(
+            AddedTitleNoOutageCommentPct,
+            "title_outage_report_pct",
+            each PercentNumber([title_outage_report_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleRealOutagePct =
+        Table.AddColumn(
+            AddedTitleOutageReportPct,
+            "title_real_outage_pct",
+            each PercentNumber([title_real_outage_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleHardViolationPct =
+        Table.AddColumn(
+            AddedTitleRealOutagePct,
+            "title_hard_violation_pct",
+            each PercentNumber([title_hard_violation_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleMissingReportPct =
+        Table.AddColumn(
+            AddedTitleHardViolationPct,
+            "title_missing_report_pct",
+            each PercentNumber([title_missing_report_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleActualDurationSuspectPct =
+        Table.AddColumn(
+            AddedTitleMissingReportPct,
+            "title_actual_duration_suspect_pct",
+            each PercentNumber([title_actual_duration_suspect_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitleWrongClosurePct =
+        Table.AddColumn(
+            AddedTitleActualDurationSuspectPct,
+            "title_wrong_closure_pct",
+            each PercentNumber([title_wrong_closure_count], [activity_title_cr_count]),
+            type number
+        ),
+
+    AddedTitlePlannedOutageWrongReportPct =
+        Table.AddColumn(
+            AddedTitleWrongClosurePct,
+            "title_planned_outage_wrong_report_pct",
+            each PercentNumber([title_planned_outage_wrong_report_count], [title_schedule_outage_count]),
+            type number
+        ),
+
+    AddedTitlePlannedDurationVsReportMaxPct =
+        Table.AddColumn(
+            AddedTitlePlannedOutageWrongReportPct,
+            "title_planned_duration_vs_report_max_pct",
+            each PercentNumber([title_outage_report_max_duration_seconds_sum], [title_sched_outage_duration_seconds_sum]),
+            type number
+        ),
+
+    AddedTitlePlannedDurationVsReportEventWindowPct =
+        Table.AddColumn(
+            AddedTitlePlannedDurationVsReportMaxPct,
+            "title_planned_duration_vs_report_event_window_pct",
+            each PercentNumber([title_outage_report_event_window_duration_seconds_sum], [title_sched_outage_duration_seconds_sum]),
+            type number
+        ),
+
+    AddedTitleHighConflictPct =
+        Table.AddColumn(
+            AddedTitlePlannedDurationVsReportEventWindowPct,
+            "title_high_conflict_pct",
+            each
+                PercentNumber(
+                    [title_scenario_2_count] + [title_scenario_3_count],
+                    [activity_title_cr_count]
+                ),
+            type number
+        ),
+
+    AddedTitleUnscheduledOutageEvidencePct =
+        Table.AddColumn(
+            AddedTitleHighConflictPct,
+            "title_unscheduled_outage_evidence_pct",
+            each
+                PercentNumber(
+                    [title_scenario_3_count]
+                    + [title_scenario_4_count]
+                    + [title_scenario_5_count]
+                    + [title_scenario_7_count],
+                    [activity_title_cr_count]
+                ),
+            type number
+        ),
+
+    AddedMixedTitleFlag =
+        Table.AddColumn(
+            AddedTitleUnscheduledOutageEvidencePct,
+            "same_title_mixed_outage_behavior_flag",
+            each [title_governance_pattern] = "Mixed behavior: same title has outage and no-outage CRs",
+            type logical
+        ),
+
+    SortedRows =
+        Table.Sort(
+            AddedMixedTitleFlag,
+            {
+                {"activity_title_priority", Order.Ascending},
+                {"activity_title_key", Order.Ascending},
+                {"cr_id", Order.Ascending}
+            }
+        ),
+
+    FinalColumns =
+        Table.SelectColumns(
+            SortedRows,
+            {
+                "activity_title_priority",
+                "activity_title_audit_case",
+                "activity_title_recommendation",
+                "activity_title_key",
+                "title_governance_pattern",
+                "cr_id",
+                "brief_description",
+                "assign_dept",
+                "requested_by",
+                "location",
+                "category",
+                "subcategory",
+                "display_name",
+
+                "outage_evidence_source_list",
+                "outage_evidence_score",
+                "schedule_outage_evidence_flag",
+                "actual_outage_evidence_flag",
+                "comment_outage_evidence_flag",
+                "no_outage_comment_evidence_flag",
+                "outage_report_evidence_flag",
+                "real_outage_evidence_flag",
+                "all_outage_sources_available_flag",
+
+                "scenario_2_schedule_actual_no_outage_comment_report_outage_flag",
+                "scenario_3_no_schedule_actual_no_outage_comment_no_report_flag",
+                "scenario_4_no_schedule_comment_outage_no_report_flag",
+                "scenario_5_no_schedule_comment_outage_report_outage_flag",
+                "scenario_6_report_outage_without_cr_outage_evidence_flag",
+                "scenario_7_actual_outage_no_comment_no_report_flag",
+                "scenario_8_scheduled_only_no_actual_comment_report_flag",
+                "scenario_9_no_outage_comment_conflicts_with_actual_or_report_flag",
+                "scenario_10_actual_duration_suspect_flag",
+                "scenario_11_planned_unplanned_type_mismatch_flag",
+                "scenario_12_not_implemented_cancelled_review_only_flag",
+
+                "title_missing_report_any_outage_evidence_flag",
+                "schedule_vs_actual_planning_gap_flag",
+                "actual_equals_schedule_but_report_smaller_flag",
+                "blank_closing_or_review_for_outage_flag",
+                "closure_code_blank_flag",
+                "completion_code_blank_flag",
+                "blank_assignment_group_flag",
+                "blank_requester_flag",
+                "blank_title_flag",
+                "site_missing_in_outage_report_flag",
+
+                "same_title_mixed_outage_behavior_flag",
+                "activity_title_cr_count",
+                "activity_title_cr_list",
+                "title_top_assignment_group",
+                "title_top_requester",
+                "title_top_location",
+                "title_real_outage_rate",
+                "title_hard_violation_rate",
+
+                "title_schedule_outage_pct",
+                "title_actual_outage_pct",
+                "title_comment_outage_pct",
+                "title_no_outage_comment_pct",
+                "title_outage_report_pct",
+                "title_real_outage_pct",
+                "title_hard_violation_pct",
+                "title_missing_report_pct",
+                "title_planned_outage_wrong_report_pct",
+                "title_planned_duration_vs_report_max_pct",
+                "title_planned_duration_vs_report_event_window_pct",
+                "title_actual_duration_suspect_pct",
+                "title_wrong_closure_pct",
+                "title_high_conflict_pct",
+                "title_unscheduled_outage_evidence_pct",
+
+                "title_schedule_outage_count",
+                "title_actual_outage_count",
+                "title_comment_outage_count",
+                "title_no_outage_comment_count",
+                "title_outage_report_count",
+                "title_real_outage_count",
+                "title_hard_violation_count",
+                "title_missing_report_count",
+                "title_planned_outage_wrong_report_count",
+                "title_actual_outside_schedule_count",
+                "title_actual_duration_suspect_count",
+                "title_wrong_closure_count",
+                "title_sched_outage_duration_seconds_sum",
+                "title_outage_report_max_duration_seconds_sum",
+                "title_outage_report_event_window_duration_seconds_sum",
+                "title_scenario_2_count",
+                "title_scenario_3_count",
+                "title_scenario_4_count",
+                "title_scenario_5_count",
+                "title_scenario_6_count",
+                "title_scenario_7_count",
+                "title_scenario_8_count",
+                "title_scenario_9_count",
+                "title_scenario_10_count",
+                "title_scenario_11_count",
+                "title_scenario_12_count",
+
+                "sched_outage_duration_text",
+                "actual_outage_duration_text",
+                "outage_report_duration_text",
+                "closing_comment_duration_text",
+                "review_result_duration_text",
+                "comment_review_duration_text",
+
+                "sched_outage_duration_seconds",
+                "actual_outage_duration_seconds",
+                "outage_report_selected_duration_seconds",
+                "outage_report_max_duration_seconds",
+                "outage_report_event_window_duration_seconds",
+                "comment_review_duration_seconds",
+
+                "closing_comment",
+                "review_result",
+                "closure_code",
+                "completion_code",
+                "outage_type_summary",
+                "incident_list",
+                "site_id_list",
+                "affected_object_list",
+
+                "actual_outage_missing_report_flag",
+                "comment_review_outage_missing_report_flag",
+                "combined_missing_outage_flag",
+                "actual_outage_without_schedule_flag",
+                "actual_outage_outside_schedule_flag",
+                "actual_outage_duration_suspect_flag",
+                "actual_vs_report_duration_mismatch_flag",
+                "schedule_vs_report_duration_mismatch_flag",
+                "actual_comment_review_report_mismatch_flag",
+                "planned_unplanned_type_mismatch_flag",
+                "planned_outage_wrong_report_flag",
+                "wrong_closure_code_flag",
+                "not_implemented_or_cancelled_flag",
+
+                "final_audit_status",
+                "governance_risk_level",
+                "hard_governance_violation_flag",
+                "final_governance_violation_flag",
+                "final_management_action",
+                "recommended_action_owner",
+                "manual_review_priority",
+                "duration_gap_actual_vs_report_text",
+                "outside_schedule_gap_text",
+                "final_recommendation",
+                "closure_recommendation_code"
+            },
+            MissingField.UseNull
+        )
+in
+    FinalColumns
+
